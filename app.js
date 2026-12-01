@@ -24,11 +24,11 @@ const fmtBRL = (val) => {
   return Number(val).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
 
-function showToast(msg) {
+function showToast(msg, duration = 3500) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 3000);
+  setTimeout(() => el.classList.add("hidden"), duration);
 }
 
 async function carregarResumoEFiltros() {
@@ -588,26 +588,81 @@ document.getElementById("form-novo-material").addEventListener("submit", async (
   await carregarModuloCadastros();
 });
 
-document.getElementById("btn-preencher-specs").addEventListener("click", async () => {
-  const res = await fetch(`${API_URL}/gestao/materiais/preencher-specs`, { method: "POST" }).then((r) => r.json());
-  showToast(`${res.atualizados} material(is) atualizado(s)!`);
-  await carregarModuloCadastros();
+document.getElementById("btn-preencher-specs").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const textoOrig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span> Analisando descrições...`;
+  try {
+    const res = await fetch(`${API_URL}/gestao/materiais/preencher-specs`, { method: "POST" }).then((r) => r.json());
+    showToast(`${res.atualizados} material(is) atualizado(s)!`);
+    await carregarModuloCadastros();
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = textoOrig;
+  }
 });
 
 document.getElementById("form-import-base").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const arq = document.getElementById("arq-base-itens").files[0];
-  if (!arq) return showToast("Selecione um arquivo .xlsx.");
-  const fd = new FormData();
-  fd.append("arquivo", arq);
-  fd.append("nome_aba", document.getElementById("nome-aba-base").value || "Base de itens");
-  fd.append("sobrescrever_existentes", document.getElementById("sobrescrever-base").checked);
+  const arqInput = document.getElementById("arq-base-itens");
+  const arq = arqInput.files[0];
+  const feedback = document.getElementById("import-base-feedback");
+  const btn = document.getElementById("btn-submit-import-base");
 
-  const resp = await fetch(`${API_URL}/gestao/materiais/importar-base`, { method: "POST", body: fd });
-  const data = await resp.json();
-  if (!resp.ok) return showToast(data.detail || "Erro ao importar planilha.");
-  showToast(`Importados: ${data.inseridos} novos, ${data.atualizados} atualizados, ${data.ignorados} mantidos.`);
-  await carregarModuloCadastros();
+  if (!arq) {
+    feedback.className = "import-feedback error";
+    feedback.innerHTML = `⚠️ Selecione um arquivo <strong>.xlsx</strong> antes de importar.`;
+    return;
+  }
+
+  const textoOrig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span> Enviando e importando planilha...`;
+  feedback.className = "import-feedback";
+  feedback.innerHTML = `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> e processando itens no banco...</span>`;
+
+  try {
+    const fd = new FormData();
+    fd.append("arquivo", arq);
+    fd.append("nome_aba", document.getElementById("nome-aba-base").value || "Base de itens");
+    fd.append("sobrescrever_existentes", document.getElementById("sobrescrever-base").checked ? "true" : "false");
+
+    const resp = await fetch(`${API_URL}/gestao/materiais/importar-base`, {
+      method: "POST",
+      body: fd,
+    });
+
+    const rawText = await resp.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = { detail: rawText || `Erro HTTP ${resp.status}` };
+    }
+
+    if (!resp.ok) {
+      const msgErro = Array.isArray(data.detail)
+        ? data.detail.map((d) => d.msg).join("; ")
+        : (data.detail || `Falha na importação (HTTP ${resp.status})`);
+      feedback.className = "import-feedback error";
+      feedback.innerHTML = `❌ <span>${msgErro}</span>`;
+      showToast("Erro ao importar planilha.");
+      return;
+    }
+
+    feedback.className = "import-feedback success";
+    feedback.innerHTML = `✅ <span>Importação concluída! <strong>${data.inseridos}</strong> inserido(s), <strong>${data.atualizados}</strong> atualizado(s) e <strong>${data.ignorados}</strong> mantido(s) (de ${data.linhas_lidas} linhas válidas).</span>`;
+    showToast(`Importados: ${data.inseridos} novos!`);
+    await carregarModuloCadastros();
+    await carregarResumoEFiltros();
+  } catch (err) {
+    feedback.className = "import-feedback error";
+    feedback.innerHTML = `❌ <span>Não foi possível conectar ao servidor (${err.message}). Verifique se o <code>uvicorn</code> está rodando e se <code>python-multipart</code> e <code>openpyxl</code> estão instalados.</span>`;
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = textoOrig;
+  }
 });
 
 document.getElementById("form-novo-fornecedor").addEventListener("submit", async (e) => {
@@ -641,10 +696,19 @@ document.getElementById("form-novo-vinculo").addEventListener("submit", async (e
   await carregarModuloCadastros();
 });
 
-document.getElementById("btn-sincronizar-vinc").addEventListener("click", async () => {
-  const res = await fetch(`${API_URL}/gestao/vinculos/sincronizar`, { method: "POST" }).then((r) => r.json());
-  showToast(`${res.criados} vínculo(s) sincronizado(s)!`);
-  await carregarModuloCadastros();
+document.getElementById("btn-sincronizar-vinc").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const textoOrig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span> Sincronizando...`;
+  try {
+    const res = await fetch(`${API_URL}/gestao/vinculos/sincronizar`, { method: "POST" }).then((r) => r.json());
+    showToast(`${res.criados} vínculo(s) sincronizado(s)!`);
+    await carregarModuloCadastros();
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = textoOrig;
+  }
 });
 
 document.getElementById("busca-gestao-mat").addEventListener("input", carregarGestaoMateriais);
