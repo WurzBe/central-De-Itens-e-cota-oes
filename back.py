@@ -565,13 +565,32 @@ def preencher_specs_pendentes():
 async def importar_base_itens(
     arquivo: UploadFile = File(...),
     nome_aba: str = Form("Base de itens"),
-    sobrescrever_existentes: bool = Form(False),
+    sobrescrever_existentes: str = Form("false"),
 ):
+    sobrescrever = str(sobrescrever_existentes).strip().lower() in ("true", "1", "on", "sim")
     conteudo = await arquivo.read()
+    if not conteudo:
+        raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
+
     try:
-        df_raw = pd.read_excel(io.BytesIO(conteudo), sheet_name=nome_aba.strip() or "Base de itens", header=None)
+        xl = pd.ExcelFile(io.BytesIO(conteudo))
+        aba_alvo = (nome_aba or "").strip() or "Base de itens"
+        if aba_alvo not in xl.sheet_names:
+            aba_match = next((s for s in xl.sheet_names if _norm_sem_acento(s) == _norm_sem_acento(aba_alvo)), None)
+            if aba_match:
+                aba_alvo = aba_match
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Aba '{aba_alvo}' não encontrada. Abas disponíveis: {', '.join(xl.sheet_names)}",
+                )
+        df_raw = xl.parse(sheet_name=aba_alvo, header=None)
+    except HTTPException:
+        raise
+    except ImportError as exc:
+        raise HTTPException(status_code=500, detail=f"Biblioteca ausente no Python: {exc}. Instale openpyxl.")
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler aba '{nome_aba}': {exc}")
+        raise HTTPException(status_code=400, detail=f"Erro ao ler planilha: {exc}")
 
     if df_raw.empty:
         return {"inseridos": 0, "atualizados": 0, "ignorados": 0, "linhas_lidas": 0}
@@ -584,7 +603,7 @@ async def importar_base_itens(
             break
 
     if header_idx is None:
-        raise HTTPException(status_code=400, detail="Cabeçalho ('Descrição' / 'Item') não encontrado na aba.")
+        raise HTTPException(status_code=400, detail="Cabeçalho ('Descrição' e 'Item' ou 'Código') não encontrado na aba.")
 
     df = df_raw.iloc[header_idx + 1:].copy()
     raw_cols = df_raw.iloc[header_idx].tolist()
@@ -659,7 +678,7 @@ async def importar_base_itens(
                 (reg["codigo"], reg["descricao"], reg["categoria"], reg["dn"], reg["pn"], reg["material_fabricacao"], reg["descricao_tecnica"]),
             )
             inseridos += 1
-        elif sobrescrever_existentes:
+        elif sobrescrever:
             mid_ex = int(existente.iloc[0]["id"])
             write(
                 """UPDATE materiais
