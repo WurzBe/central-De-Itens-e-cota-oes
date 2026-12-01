@@ -5,11 +5,13 @@ import re
 import sqlite3
 import traceback
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -21,6 +23,8 @@ except ImportError:
     ThreadedConnectionPool = None
 
 BASE_DIR = Path(__file__).resolve().parent
+ANEXOS_DIR = BASE_DIR / "anexos_arquivos"
+ANEXOS_DIR.mkdir(exist_ok=True)
 
 app = FastAPI(title="Central de Suprimentos API")
 
@@ -218,6 +222,12 @@ def _limpar_codigo_numerico(raw_val) -> str:
     return dig if dig else s
 
 
+def _sanitize_filename(name: str) -> str:
+    base = Path(name or "arquivo").name
+    limpo = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    return limpo or "arquivo.bin"
+
+
 def _decode_base64_file(b64_str: str) -> bytes:
     if not b64_str:
         return b""
@@ -403,11 +413,6 @@ def _obter_ou_enriquecer_material(
     criar_se_nao_existir: bool = True,
     sobrescrever_existentes: bool = False,
 ):
-    """
-    Sempre confere se o material já existe (por código numérico ou descrição).
-    Nunca apaga dados já existentes: apenas preenche campos vazios (incluindo DN e DE)
-    ou acrescenta informações complementares sem remover o que já estava salvo.
-    """
     cod_limpo = _limpar_codigo_numerico(codigo)
     desc_limpa = (descricao or "").strip()
     dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_limpa) if desc_limpa else ("", "", "", "", "")
@@ -598,6 +603,20 @@ class CotacaoManualIn(BaseModel):
     fornecedor_nome: str = ""
     observacoes: str = ""
     itens: List[CotacaoItemIn]
+
+
+class AnexoUploadJsonIn(BaseModel):
+    filename: str
+    file_base64: str
+    entidade_tipo: str = "geral"
+    entidade_id: Optional[int] = None
+    tipo_documento: str = "Documento técnico"
+    observacoes: str = ""
+
+
+class BackupRestaurarJsonIn(BaseModel):
+    filename: str
+    file_base64: str
 
 
 @app.get("/api/resumo")
@@ -791,6 +810,7 @@ def get_meta_cadastros():
     """).iloc[0].to_dict()
     mats = read("SELECT id, codigo, descricao, dn, de FROM materiais ORDER BY descricao").fillna("").to_dict(orient="records")
     forns = read("SELECT id, razao_social FROM fornecedores ORDER BY razao_social").fillna("").to_dict(orient="records")
+    cots = read("SELECT id, processo, data_cotacao FROM cotacoes ORDER BY id DESC").fillna("").to_dict(orient="records")
     return {
         "kpis": {k: int(v or 0) for k, v in kpis.items()},
         "opcoes": {
@@ -804,6 +824,7 @@ def get_meta_cadastros():
         },
         "materiais_resumo": mats,
         "fornecedores_resumo": forns,
+        "cotacoes_resumo": cots,
     }
 
 
@@ -1504,6 +1525,177 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
     except Exception as exc:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Erro interno ao importar cotação: {type(exc).__name__}: {exc}")
+
+
+# --- Módulo Anexos & Backup (Base64) ---
+@app.get("/api/anexos")
+def listar_anexos(q: str = "", entidade_tipo: str = ""):
+    df = read("SELECT * FROM anexos ORDER BY id DESC").fillna("")
+    if entidade_tipo:
+        df = df[df["entidade_tipo"] == entidade_tipo]
+    if q.strip():
+        t = norm(q)
+        df = df[df.apply(
+            lambda r: t in norm(f"{r['nome_original']} {r['tipo_documento']} {r['entidade_tipo']} {r['entidade_id']} {r['observacoes']}"),
+            axis=1,
+        )]
+
+    mats_map = {
+        int(r["id"]): (f"[#{r['codigo']}] " if str(r["codigo"]).strip() else "") + str(r["descricao"])
+        for _, r in read("SELECT id, codigo, descricao FROM materiais").fillna("").iterrows()
+    }
+    forns_map = {
+        int(r["id"]): str(r["razao_social"])
+        for _, r in read("SELECT id, razao_social FROM fornecedores").fillna("").iterrows()
+    }
+    cots_map = {
+        int(r["id"]): str(r["processo"])
+        for _, r in read("SELECT id, processo FROM cotacoes").fillna("").iterrows()
+    }
+
+    rows = []
+    for _, r in df.iterrows():
+        et = str(r["entidade_tipo"] or "geral")
+        eid = int(r["entidade_id"]) if str(r["entidade_id"]).strip().isdigit() else None
+        ref_nome = "Geral"
+        if et == "material" and eid in mats_map:
+            ref_nome = f"Material: {mats_map[eid]}"
+        elif et == "fornecedor" and eid in forns_map:
+            ref_nome = f"Fornecedor: {forns_map[eid]}"
+        elif et == "cotacao" and eid in cots_map:
+            ref_nome = f"Cotação: {cots_map[eid]}"
+        elif eid:
+            ref_nome = f"{et.capitalize()} #{eid}"
+
+        arq_path = ANEXOS_DIR / str(r["caminho_arquivo"] or "")
+        tamanho_kb = round(arq_path.stat().st_size / 1024, 1) if arq_path.exists() else 0.0
+
+        rows.append({
+            "id": int(r["id"]),
+            "entidade_tipo": et,
+            "entidade_id": eid,
+            "referencia": ref_nome,
+            "tipo_documento": str(r["tipo_documento"] or "Documento"),
+            "nome_original": str(r["nome_original"] or ""),
+            "data_upload": str(r["data_upload"] or ""),
+            "observacoes": str(r["observacoes"] or ""),
+            "tamanho_kb": tamanho_kb,
+            "arquivo_disponivel": arq_path.exists(),
+        })
+    return rows
+
+
+@app.post("/api/anexos/upload-json")
+def upload_anexo_json(body: AnexoUploadJsonIn):
+    try:
+        conteudo = _decode_base64_file(body.file_base64)
+        if not conteudo:
+            raise HTTPException(status_code=400, detail="O arquivo anexado está vazio.")
+
+        nome_orig = Path(body.filename or "anexo").name
+        nome_seguro = _sanitize_filename(nome_orig)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        nome_disco = f"{stamp}_{nome_seguro}"
+        destino = ANEXOS_DIR / nome_disco
+        destino.write_bytes(conteudo)
+
+        et = (body.entidade_tipo or "geral").strip().lower()
+        eid = int(body.entidade_id) if body.entidade_id else None
+        tipo_doc = (body.tipo_documento or "Documento técnico").strip()
+        data_up = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+        write(
+            """INSERT INTO anexos(entidade_tipo, entidade_id, tipo_documento, nome_original, caminho_arquivo, data_upload, observacoes)
+               VALUES(?,?,?,?,?,?,?)""",
+            (et, eid, tipo_doc, nome_orig, nome_disco, data_up, (body.observacoes or "").strip()),
+        )
+        row_new = read("SELECT id FROM anexos WHERE caminho_arquivo=? ORDER BY id DESC LIMIT 1", (nome_disco,))
+        anexo_id = int(row_new.iloc[0]["id"]) if not row_new.empty else None
+
+        return {
+            "ok": True,
+            "id": anexo_id,
+            "nome_original": nome_orig,
+            "tamanho_kb": round(len(conteudo) / 1024, 1),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Erro ao salvar anexo: {type(exc).__name__}: {exc}")
+
+
+@app.get("/api/anexos/{anexo_id}/download-json")
+def baixar_anexo_json(anexo_id: int):
+    df = read("SELECT * FROM anexos WHERE id=?", (anexo_id,))
+    if df.empty:
+        raise HTTPException(status_code=404, detail="Anexo não encontrado.")
+    row = df.iloc[0].fillna("")
+    arq_path = ANEXOS_DIR / str(row["caminho_arquivo"])
+    if not arq_path.exists():
+        raise HTTPException(status_code=404, detail="Arquivo físico não encontrado no disco.")
+    dados = arq_path.read_bytes()
+    return {
+        "id": int(row["id"]),
+        "filename": str(row["nome_original"] or arq_path.name),
+        "file_base64": base64.b64encode(dados).decode("ascii"),
+    }
+
+
+@app.delete("/api/anexos/{anexo_id}")
+def excluir_anexo(anexo_id: int):
+    df = read("SELECT caminho_arquivo FROM anexos WHERE id=?", (anexo_id,))
+    if not df.empty:
+        nome_disco = str(df.iloc[0]["caminho_arquivo"] or "").strip()
+        if nome_disco:
+            arq_path = ANEXOS_DIR / nome_disco
+            if arq_path.exists():
+                try:
+                    arq_path.unlink()
+                except OSError:
+                    pass
+    write("DELETE FROM anexos WHERE id=?", (anexo_id,))
+    return {"ok": True}
+
+
+@app.get("/api/backup/exportar-json")
+def exportar_backup_json():
+    if USAR_POSTGRES:
+        raise HTTPException(status_code=400, detail="Backup em arquivo .db disponível no modo local SQLite.")
+    if not DB_LOCAL.exists():
+        init_db()
+    dados_db = DB_LOCAL.read_bytes()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return {
+        "filename": f"backup_central_{stamp}.db",
+        "tamanho_kb": round(len(dados_db) / 1024, 1),
+        "file_base64": base64.b64encode(dados_db).decode("ascii"),
+    }
+
+
+@app.post("/api/backup/restaurar-json")
+def restaurar_backup_json(body: BackupRestaurarJsonIn):
+    if USAR_POSTGRES:
+        raise HTTPException(status_code=400, detail="Restauração de .db disponível no modo local SQLite.")
+    try:
+        conteudo = _decode_base64_file(body.file_base64)
+        if not conteudo or len(conteudo) < 100:
+            raise HTTPException(status_code=400, detail="Arquivo de backup inválido ou vazio.")
+        if not conteudo.startswith(b"SQLite format 3"):
+            raise HTTPException(status_code=400, detail="O arquivo enviado não é um banco SQLite (.db) válido.")
+
+        if DB_LOCAL.exists():
+            seguranca_path = BASE_DIR / f"pre_restore_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+            seguranca_path.write_bytes(DB_LOCAL.read_bytes())
+
+        DB_LOCAL.write_bytes(conteudo)
+        init_db()
+        return {"ok": True, "filename": body.filename, "tamanho_kb": round(len(conteudo) / 1024, 1)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Erro ao restaurar backup: {type(exc).__name__}: {exc}")
 
 
 if (BASE_DIR / "index.html").exists():
