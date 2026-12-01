@@ -11,6 +11,14 @@ const state = {
   detailData: null,
 };
 
+const cadState = {
+  meta: null,
+  materiais: [],
+  selectedMatId: null,
+  fornecedores: [],
+  selectedFornId: null,
+};
+
 const fmtBRL = (val) => {
   if (val === null || val === undefined) return "Sem cotação";
   return Number(val).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
@@ -20,7 +28,7 @@ function showToast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.remove("hidden");
-  setTimeout(() => el.classList.add("hidden"), 2800);
+  setTimeout(() => el.classList.add("hidden"), 3000);
 }
 
 async function carregarResumoEFiltros() {
@@ -35,14 +43,12 @@ async function carregarResumoEFiltros() {
   document.getElementById("kpi-ax").textContent = resResumo.anexos;
 
   const selCat = document.getElementById("filtro-categoria");
-  resFiltros.categorias.forEach((c) => {
-    selCat.insertAdjacentHTML("beforeend", `<option value="${c}">${c}</option>`);
-  });
+  selCat.innerHTML = `<option value="">Todas as categorias</option>` +
+    resFiltros.categorias.map((c) => `<option value="${c}">${c}</option>`).join("");
 
   const selMat = document.getElementById("filtro-material");
-  resFiltros.materiais_fabricacao.forEach((m) => {
-    selMat.insertAdjacentHTML("beforeend", `<option value="${m}">${m}</option>`);
-  });
+  selMat.innerHTML = `<option value="">Todos os materiais</option>` +
+    resFiltros.materiais_fabricacao.map((m) => `<option value="${m}">${m}</option>`).join("");
 }
 
 async function carregarMateriais() {
@@ -230,7 +236,243 @@ async function alterarStatus(id, novoStatus) {
   await carregarMateriais();
 }
 
-// Eventos
+/* Módulo Materiais & Fornecedores */
+function preencherSelect(selectId, opcoes, formatFn = (x) => x || "—") {
+  const el = document.getElementById(selectId);
+  if (!el) return;
+  el.innerHTML = opcoes.map((op) => `<option value="${op}">${formatFn(op)}</option>`).join("");
+}
+
+async function carregarModuloCadastros() {
+  const meta = await fetch(`${API_URL}/meta-cadastros`).then((r) => r.json());
+  cadState.meta = meta;
+
+  document.getElementById("kpi-c-mat").textContent = meta.kpis.tot_m;
+  document.getElementById("kpi-c-val").textContent = meta.kpis.val_m;
+  document.getElementById("kpi-c-rev").textContent = meta.kpis.rev_m;
+  document.getElementById("kpi-c-forn").textContent = meta.kpis.tot_f;
+  document.getElementById("kpi-c-vinc").textContent = meta.kpis.tot_v;
+
+  preencherSelect("novo-mat-cat", meta.opcoes.categorias, (c) => c || "(Sem categoria)");
+  preencherSelect("novo-mat-fab", meta.opcoes.materiais_fabricacao, (m) => m || "(Não especificado)");
+  preencherSelect("novo-mat-conex", meta.opcoes.conexoes, (c) => c || "(Não especificada)");
+  preencherSelect("novo-mat-ac", meta.opcoes.acionamentos, (a) => a || "(Não especificado)");
+  preencherSelect("novo-mat-aplic", meta.opcoes.aplicacoes, (a) => a || "(Não especificada)");
+  preencherSelect("novo-mat-status", meta.opcoes.status, (s) => s);
+  preencherSelect("vinc-tipo-select", meta.opcoes.tipos_relacao, (t) => t);
+
+  document.getElementById("vinc-mat-select").innerHTML = meta.materiais_resumo
+    .map((m) => `<option value="${m.id}">${m.descricao} (DN ${m.dn || "—"})</option>`)
+    .join("");
+
+  document.getElementById("vinc-forn-select").innerHTML = meta.fornecedores_resumo
+    .map((f) => `<option value="${f.id}">${f.razao_social}</option>`)
+    .join("");
+
+  const dataInput = document.getElementById("vinc-data-input");
+  if (dataInput && !dataInput.value) {
+    dataInput.value = new Date().toISOString().slice(0, 10);
+  }
+
+  await Promise.all([carregarGestaoMateriais(), carregarGestaoFornecedores(), carregarVinculos()]);
+}
+
+async function carregarGestaoMateriais() {
+  const q = document.getElementById("busca-gestao-mat").value || "";
+  const status = document.getElementById("filtro-status-gestao-mat").value || "";
+  const params = new URLSearchParams({ q, status });
+  const rows = await fetch(`${API_URL}/gestao/materiais?${params}`).then((r) => r.json());
+  cadState.materiais = rows;
+
+  const lista = document.getElementById("lista-gestao-mat");
+  if (!rows.length) {
+    lista.innerHTML = `<p class="muted-text">Nenhum material encontrado.</p>`;
+    document.getElementById("form-edicao-mat-container").innerHTML = `<p class="muted-text">Sem item selecionado.</p>`;
+    return;
+  }
+
+  if (!rows.some((r) => r.id === cadState.selectedMatId)) {
+    cadState.selectedMatId = rows[0].id;
+  }
+
+  lista.innerHTML = rows.slice(0, 80).map((m) => {
+    const sel = m.id === cadState.selectedMatId ? "selected" : "";
+    const meta = [m.codigo ? `<span class="code-tag">${m.codigo}</span>` : "", m.material_fabricacao, m.dn ? `DN ${m.dn}` : "", m.categoria]
+      .filter(Boolean).join(" • ");
+    return `
+      <div class="mat-card ${sel}" onclick="selecionarGestaoMaterial(${m.id})">
+        <div class="mat-card-top"><span>${m.descricao}</span><span>${m.status || "Em revisão"}</span></div>
+        ${meta ? `<div class="mat-card-meta">${meta}</div>` : ""}
+      </div>
+    `;
+  }).join("");
+
+  renderFormEdicaoMaterial();
+}
+
+function selecionarGestaoMaterial(id) {
+  cadState.selectedMatId = id;
+  carregarGestaoMateriais();
+}
+
+function renderFormEdicaoMaterial() {
+  const item = cadState.materiais.find((m) => m.id === cadState.selectedMatId);
+  const cont = document.getElementById("form-edicao-mat-container");
+  if (!item || !cadState.meta) return;
+
+  const opts = (arr, val) => arr.map((o) => `<option value="${o}" ${o === val ? "selected" : ""}>${o || "—"}</option>`).join("");
+
+  cont.innerHTML = `
+    <h4>Editando: ${item.descricao}</h4>
+    <form id="form-editar-mat-ativo" class="form-grid">
+      <label>Descrição * <input type="text" name="descricao" value="${item.descricao}" required /></label>
+      <label>Código interno / CAJ <input type="text" name="codigo" value="${item.codigo || ""}" /></label>
+      <label>Categoria <select name="categoria">${opts(cadState.meta.opcoes.categorias, item.categoria)}</select></label>
+      <label>Subcategoria <input type="text" name="subcategoria" value="${item.subcategoria || ""}" /></label>
+      <label>Status <select name="status">${opts(cadState.meta.opcoes.status, item.status)}</select></label>
+      <label>Material de fabricação <select name="material_fabricacao">${opts(cadState.meta.opcoes.materiais_fabricacao, item.material_fabricacao)}</select></label>
+      <label>DN <input type="text" name="dn" value="${item.dn || ""}" /></label>
+      <label>PN <input type="text" name="pn" value="${item.pn || ""}" /></label>
+      <label>Tipo de conexão <select name="tipo_conexao">${opts(cadState.meta.opcoes.conexoes, item.tipo_conexao)}</select></label>
+      <label>Acionamento <select name="acionamento">${opts(cadState.meta.opcoes.acionamentos, item.acionamento)}</select></label>
+      <label>Aplicação <select name="aplicacao">${opts(cadState.meta.opcoes.aplicacoes, item.aplicacao)}</select></label>
+      <label>Fabricante <input type="text" name="fabricante" value="${item.fabricante || ""}" /></label>
+      <label>Modelo <input type="text" name="modelo" value="${item.modelo || ""}" /></label>
+      <label>Código fabricante <input type="text" name="codigo_fabricante" value="${item.codigo_fabricante || ""}" /></label>
+      <label class="span-2">Palavras-chave <input type="text" name="palavras_chave" value="${item.palavras_chave || ""}" /></label>
+      <label class="span-2">Descrição técnica <textarea name="descricao_tecnica" rows="2">${item.descricao_tecnica || ""}</textarea></label>
+      <button type="submit" class="btn-primary span-2">💾 Salvar alterações</button>
+    </form>
+    <div class="danger-zone">
+      <label class="checkbox-row"><input type="checkbox" id="chk-del-mat" /> Confirmo a exclusão permanente deste material</label>
+      <button type="button" class="btn-danger" onclick="excluirMaterialAtivo(${item.id})">🗑️ Excluir material selecionado</button>
+    </div>
+  `;
+
+  document.getElementById("form-editar-mat-ativo").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = Object.fromEntries(new FormData(e.target).entries());
+    const resp = await fetch(`${API_URL}/gestao/materiais/${item.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      const err = await resp.json();
+      return showToast(err.detail || "Erro ao salvar material.");
+    }
+    showToast("Material atualizado com sucesso!");
+    await carregarModuloCadastros();
+  });
+}
+
+async function excluirMaterialAtivo(id) {
+  if (!document.getElementById("chk-del-mat").checked) {
+    return showToast("Marque a confirmação antes de excluir.");
+  }
+  await fetch(`${API_URL}/gestao/materiais/${id}`, { method: "DELETE" });
+  showToast("Material excluído.");
+  await carregarModuloCadastros();
+}
+
+async function carregarGestaoFornecedores() {
+  const q = document.getElementById("busca-gestao-forn").value || "";
+  const rows = await fetch(`${API_URL}/gestao/fornecedores?q=${encodeURIComponent(q)}`).then((r) => r.json());
+  cadState.fornecedores = rows;
+
+  const lista = document.getElementById("lista-gestao-forn");
+  if (!rows.length) {
+    lista.innerHTML = `<p class="muted-text">Nenhum fornecedor encontrado.</p>`;
+    document.getElementById("form-edicao-forn-container").innerHTML = `<p class="muted-text">Sem item selecionado.</p>`;
+    return;
+  }
+  if (!rows.some((r) => r.id === cadState.selectedFornId)) {
+    cadState.selectedFornId = rows[0].id;
+  }
+
+  lista.innerHTML = rows.map((f) => {
+    const sel = f.id === cadState.selectedFornId ? "selected" : "";
+    const sub = [f.cnpj ? `CNPJ: ${f.cnpj}` : "", f.contato ? `Contato: ${f.contato}` : "", f.telefone].filter(Boolean).join(" • ");
+    return `
+      <div class="mat-card ${sel}" onclick="selecionarGestaoFornecedor(${f.id})">
+        <div class="mat-card-top"><span>${f.razao_social}</span><span>${f.qtd_cots} prop.</span></div>
+        ${sub ? `<div class="mat-card-meta">${sub}</div>` : ""}
+      </div>
+    `;
+  }).join("");
+
+  renderFormEdicaoFornecedor();
+}
+
+function selecionarGestaoFornecedor(id) {
+  cadState.selectedFornId = id;
+  carregarGestaoFornecedores();
+}
+
+function renderFormEdicaoFornecedor() {
+  const f = cadState.fornecedores.find((x) => x.id === cadState.selectedFornId);
+  const cont = document.getElementById("form-edicao-forn-container");
+  if (!f) return;
+
+  cont.innerHTML = `
+    <h4>🏢 ${f.razao_social}</h4>
+    <form id="form-editar-forn-ativo" class="form-grid">
+      <label>Razão social * <input type="text" name="razao_social" value="${f.razao_social}" required /></label>
+      <label>Nome fantasia <input type="text" name="nome_fantasia" value="${f.nome_fantasia || ""}" /></label>
+      <label>CNPJ <input type="text" name="cnpj" value="${f.cnpj || ""}" /></label>
+      <label>Contato comercial <input type="text" name="contato" value="${f.contato || ""}" /></label>
+      <label>E-mail <input type="email" name="email" value="${f.email || ""}" /></label>
+      <label>Telefone <input type="text" name="telefone" value="${f.telefone || ""}" /></label>
+      <label>Site <input type="text" name="site" value="${f.site || ""}" /></label>
+      <label class="span-2">Observações <textarea name="observacoes" rows="2">${f.observacoes || ""}</textarea></label>
+      <button type="submit" class="btn-primary span-2">💾 Salvar alterações</button>
+    </form>
+    <div class="danger-zone">
+      <label class="checkbox-row"><input type="checkbox" id="chk-del-forn" /> Confirmo a exclusão permanente deste fornecedor</label>
+      <button type="button" class="btn-danger" onclick="excluirFornecedorAtivo(${f.id})">🗑️ Excluir fornecedor selecionado</button>
+    </div>
+  `;
+
+  document.getElementById("form-editar-forn-ativo").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = Object.fromEntries(new FormData(e.target).entries());
+    const resp = await fetch(`${API_URL}/gestao/fornecedores/${f.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      const err = await resp.json();
+      return showToast(err.detail || "Erro ao atualizar fornecedor.");
+    }
+    showToast("Fornecedor atualizado!");
+    await carregarModuloCadastros();
+  });
+}
+
+async function excluirFornecedorAtivo(id) {
+  if (!document.getElementById("chk-del-forn").checked) {
+    return showToast("Marque a confirmação antes de excluir.");
+  }
+  await fetch(`${API_URL}/gestao/fornecedores/${id}`, { method: "DELETE" });
+  showToast("Fornecedor excluído.");
+  await carregarModuloCadastros();
+}
+
+async function carregarVinculos() {
+  const rows = await fetch(`${API_URL}/gestao/vinculos`).then((r) => r.json());
+  document.getElementById("tabela-vinculos-tbody").innerHTML = rows.map((r) => `
+    <tr>
+      <td>${r.material}</td>
+      <td>${r.fornecedor}</td>
+      <td>${r.relacao}</td>
+      <td>${r.fabricante || "—"}</td>
+      <td>${r.data || "—"}</td>
+    </tr>
+  `).join("");
+}
+
+/* Eventos */
 let debounceTimer;
 document.getElementById("filtro-busca").addEventListener("input", () => {
   clearTimeout(debounceTimer);
@@ -271,15 +513,143 @@ document.getElementById("btn-modo-tabela").addEventListener("click", (e) => {
 });
 
 document.querySelectorAll(".nav-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", async () => {
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     const view = btn.dataset.view;
+
     document.getElementById("view-catalogo").classList.toggle("active", view === "catalogo");
-    document.getElementById("view-placeholder").classList.toggle("active", view !== "catalogo");
-    document.getElementById("placeholder-titulo").textContent = btn.textContent;
+    document.getElementById("view-cadastros").classList.toggle("active", view === "cadastros");
+    document.getElementById("view-placeholder").classList.toggle(
+      "active",
+      view !== "catalogo" && view !== "cadastros"
+    );
+
+    if (view === "cadastros") {
+      await carregarModuloCadastros();
+    } else if (view === "catalogo") {
+      await carregarResumoEFiltros();
+      await carregarMateriais();
+    } else {
+      document.getElementById("placeholder-titulo").textContent = btn.textContent;
+    }
   });
 });
+
+document.querySelectorAll(".main-subtabs .tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".main-subtabs .tab-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    document.querySelectorAll(".subtab-panel").forEach((p) => {
+      p.classList.add("hidden");
+      p.classList.remove("active");
+    });
+    const target = document.getElementById(btn.dataset.subtab);
+    target.classList.remove("hidden");
+    target.classList.add("active");
+  });
+});
+
+document.querySelectorAll("[data-matmode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-matmode]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    ["edit", "new", "import"].forEach((m) => {
+      document.getElementById(`mat-mode-${m}`).classList.toggle("hidden", m !== btn.dataset.matmode);
+    });
+  });
+});
+
+document.querySelectorAll("[data-fornmode]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-fornmode]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("forn-mode-dir").classList.toggle("hidden", btn.dataset.fornmode !== "dir");
+    document.getElementById("forn-mode-new").classList.toggle("hidden", btn.dataset.fornmode !== "new");
+  });
+});
+
+document.getElementById("form-novo-material").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const payload = Object.fromEntries(fd.entries());
+  payload.forcar_similar = fd.get("forcar_similar") === "on";
+  const resp = await fetch(`${API_URL}/gestao/materiais`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const err = await resp.json();
+    return showToast(err.detail || "Não foi possível cadastrar o material.");
+  }
+  e.target.reset();
+  showToast("Material cadastrado no catálogo!");
+  await carregarModuloCadastros();
+});
+
+document.getElementById("btn-preencher-specs").addEventListener("click", async () => {
+  const res = await fetch(`${API_URL}/gestao/materiais/preencher-specs`, { method: "POST" }).then((r) => r.json());
+  showToast(`${res.atualizados} material(is) atualizado(s)!`);
+  await carregarModuloCadastros();
+});
+
+document.getElementById("form-import-base").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const arq = document.getElementById("arq-base-itens").files[0];
+  if (!arq) return showToast("Selecione um arquivo .xlsx.");
+  const fd = new FormData();
+  fd.append("arquivo", arq);
+  fd.append("nome_aba", document.getElementById("nome-aba-base").value || "Base de itens");
+  fd.append("sobrescrever_existentes", document.getElementById("sobrescrever-base").checked);
+
+  const resp = await fetch(`${API_URL}/gestao/materiais/importar-base`, { method: "POST", body: fd });
+  const data = await resp.json();
+  if (!resp.ok) return showToast(data.detail || "Erro ao importar planilha.");
+  showToast(`Importados: ${data.inseridos} novos, ${data.atualizados} atualizados, ${data.ignorados} mantidos.`);
+  await carregarModuloCadastros();
+});
+
+document.getElementById("form-novo-fornecedor").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = Object.fromEntries(new FormData(e.target).entries());
+  const resp = await fetch(`${API_URL}/gestao/fornecedores`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const err = await resp.json();
+    return showToast(err.detail || "Erro ao cadastrar fornecedor.");
+  }
+  e.target.reset();
+  showToast("Fornecedor cadastrado!");
+  await carregarModuloCadastros();
+});
+
+document.getElementById("form-novo-vinculo").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = Object.fromEntries(new FormData(e.target).entries());
+  payload.material_id = Number(payload.material_id);
+  payload.fornecedor_id = Number(payload.fornecedor_id);
+  await fetch(`${API_URL}/gestao/vinculos`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  showToast("Vínculo salvo!");
+  await carregarModuloCadastros();
+});
+
+document.getElementById("btn-sincronizar-vinc").addEventListener("click", async () => {
+  const res = await fetch(`${API_URL}/gestao/vinculos/sincronizar`, { method: "POST" }).then((r) => r.json());
+  showToast(`${res.criados} vínculo(s) sincronizado(s)!`);
+  await carregarModuloCadastros();
+});
+
+document.getElementById("busca-gestao-mat").addEventListener("input", carregarGestaoMateriais);
+document.getElementById("filtro-status-gestao-mat").addEventListener("change", carregarGestaoMateriais);
+document.getElementById("busca-gestao-forn").addEventListener("input", carregarGestaoFornecedores);
 
 (async () => {
   await carregarResumoEFiltros();
