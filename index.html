@@ -35,6 +35,7 @@
 
     <!-- Área Principal -->
     <main class="main-content">
+      <!-- 1. Pesquisa & Catálogo -->
       <section id="view-catalogo" class="view active">
         <header class="page-header">
           <div>
@@ -47,7 +48,6 @@
           </div>
         </header>
 
-        <!-- Barra de Filtros -->
         <div class="card filter-bar">
           <input type="text" id="filtro-busca" placeholder="🔍 Buscar por descrição, código CAJ, DN (ex: 400), fabricante..." />
           <select id="filtro-categoria">
@@ -64,7 +64,6 @@
           </select>
         </div>
 
-        <!-- Barra de Ordenação e Contagem -->
         <div class="toolbar">
           <span id="contador-resultados" class="muted-text">Carregando materiais...</span>
           <div class="toolbar-actions">
@@ -84,7 +83,6 @@
           </div>
         </div>
 
-        <!-- Grade Master-Detail -->
         <div class="master-detail">
           <div class="list-column">
             <div id="lista-cards" class="cards-container"></div>
@@ -112,17 +110,182 @@
             </div>
           </div>
 
-          <!-- Painel de Detalhes -->
           <aside class="detail-column card" id="painel-detalhe">
             <div class="empty-state">Selecione um material na lista ao lado para ver os detalhes.</div>
           </aside>
         </div>
       </section>
 
+      <!-- 2. Materiais & Fornecedores -->
+      <section id="view-cadastros" class="view">
+        <header class="page-header">
+          <div>
+            <h2>Materiais & Fornecedores</h2>
+            <p>Cadastre, edite especificações técnicas, gerencie fornecedores e importe a Base de itens.</p>
+          </div>
+        </header>
+
+        <div class="kpi-row-5" id="cadastros-kpis">
+          <div class="mini-kpi"><span>Catálogo Total</span><strong id="kpi-c-mat">—</strong></div>
+          <div class="mini-kpi"><span>Itens Validados</span><strong id="kpi-c-val">—</strong></div>
+          <div class="mini-kpi"><span>Em Revisão</span><strong id="kpi-c-rev">—</strong></div>
+          <div class="mini-kpi"><span>Fornecedores</span><strong id="kpi-c-forn">—</strong></div>
+          <div class="mini-kpi"><span>Vínculos Ativos</span><strong id="kpi-c-vinc">—</strong></div>
+        </div>
+
+        <div class="tabs main-subtabs">
+          <button class="tab-btn active" data-subtab="sub-mat">🧱 Gestão de Materiais</button>
+          <button class="tab-btn" data-subtab="sub-forn">🏢 Gestão de Fornecedores</button>
+          <button class="tab-btn" data-subtab="sub-vinc">🔗 Vincular Material × Fornecedor</button>
+        </div>
+
+        <div id="sub-mat" class="subtab-panel active">
+          <div class="card action-banner">
+            <div>
+              <strong>✨ Preenchimento Inteligente de Especificações</strong>
+              <p class="muted-text">Identifica automaticamente Material de fabricação, Categoria, DN e PN a partir da descrição.</p>
+            </div>
+            <button id="btn-preencher-specs" class="btn-secondary">✨ Atualizar Specs Pendentes</button>
+          </div>
+
+          <div class="tabs">
+            <button class="tab-btn active" data-matmode="edit">✏️ Catálogo & Edição</button>
+            <button class="tab-btn" data-matmode="new">➕ Cadastrar Novo Material</button>
+            <button class="tab-btn" data-matmode="import">📥 Importar "Base de itens"</button>
+          </div>
+
+          <div id="mat-mode-edit" class="master-detail">
+            <div class="list-column">
+              <div class="filter-bar compact-2">
+                <input type="text" id="busca-gestao-mat" placeholder="🔍 Filtrar por código, descrição, DN ou material..." />
+                <select id="filtro-status-gestao-mat">
+                  <option value="">Todos os status</option>
+                  <option value="Em revisão">Em revisão</option>
+                  <option value="Validado">Validado</option>
+                  <option value="Inativo">Inativo</option>
+                </select>
+              </div>
+              <div id="lista-gestao-mat" class="cards-container"></div>
+            </div>
+
+            <div class="card detail-column" id="form-edicao-mat-container">
+              <p class="muted-text">Selecione um material na lista para editar.</p>
+            </div>
+          </div>
+
+          <div id="mat-mode-new" class="card hidden">
+            <h3>Cadastrar Novo Material</h3>
+            <form id="form-novo-material" class="form-grid">
+              <label>Descrição do material * <input type="text" name="descricao" required /></label>
+              <label>Código interno / CAJ <input type="text" name="codigo" /></label>
+              <label>Categoria <select name="categoria" id="novo-mat-cat"></select></label>
+              <label>Subcategoria <input type="text" name="subcategoria" /></label>
+              <label>Status inicial <select name="status" id="novo-mat-status"></select></label>
+              <label>Material de fabricação <select name="material_fabricacao" id="novo-mat-fab"></select></label>
+              <label>DN <input type="text" name="dn" /></label>
+              <label>PN <input type="text" name="pn" /></label>
+              <label>Tipo de conexão <select name="tipo_conexao" id="novo-mat-conex"></select></label>
+              <label>Acionamento <select name="acionamento" id="novo-mat-ac"></select></label>
+              <label>Aplicação <select name="aplicacao" id="novo-mat-aplic"></select></label>
+              <label>Fabricante <input type="text" name="fabricante" /></label>
+              <label>Modelo <input type="text" name="modelo" /></label>
+              <label>Código do fabricante <input type="text" name="codigo_fabricante" /></label>
+              <label class="span-2">Palavras-chave <input type="text" name="palavras_chave" /></label>
+              <label class="span-2">Descrição técnica / observações <textarea name="descricao_tecnica" rows="3"></textarea></label>
+              <label class="checkbox-row span-2">
+                <input type="checkbox" name="forcar_similar" /> Confirmar cadastro mesmo existindo material com descrição igual
+              </label>
+              <button type="submit" class="btn-primary span-2">✅ Salvar material no catálogo</button>
+            </form>
+          </div>
+
+          <div id="mat-mode-import" class="card hidden">
+            <h3>📥 Importar Catálogo Base (Aba "Base de itens")</h3>
+            <p class="muted-text">Importa em lote os itens da planilha base para a tabela <code>materiais</code> sem apagar dados existentes.</p>
+            <form id="form-import-base" class="form-grid">
+              <label>Planilha base (.xlsx) <input type="file" id="arq-base-itens" accept=".xlsx" required /></label>
+              <label>Nome da aba <input type="text" id="nome-aba-base" value="Base de itens" /></label>
+              <label class="checkbox-row span-2">
+                <input type="checkbox" id="sobrescrever-base" /> Atualizar descrição e especificações de códigos já existentes
+              </label>
+              <button type="submit" class="btn-primary span-2">🚀 Importar "Base de itens" para o catálogo</button>
+            </form>
+          </div>
+        </div>
+
+        <div id="sub-forn" class="subtab-panel hidden">
+          <div class="tabs">
+            <button class="tab-btn active" data-fornmode="dir">🏢 Diretório & Edição</button>
+            <button class="tab-btn" data-fornmode="new">➕ Cadastrar Novo Fornecedor</button>
+          </div>
+
+          <div id="forn-mode-dir" class="master-detail">
+            <div class="list-column">
+              <input type="text" id="busca-gestao-forn" placeholder="🔍 Buscar por razão social, fantasia, CNPJ, contato ou e-mail..." />
+              <div id="lista-gestao-forn" class="cards-container"></div>
+            </div>
+            <div class="card detail-column" id="form-edicao-forn-container">
+              <p class="muted-text">Selecione um fornecedor para editar.</p>
+            </div>
+          </div>
+
+          <div id="forn-mode-new" class="card hidden">
+            <h3>Cadastrar Novo Fornecedor</h3>
+            <form id="form-novo-fornecedor" class="form-grid">
+              <label>Razão social * <input type="text" name="razao_social" required /></label>
+              <label>Nome fantasia <input type="text" name="nome_fantasia" /></label>
+              <label>CNPJ <input type="text" name="cnpj" /></label>
+              <label>Contato comercial <input type="text" name="contato" /></label>
+              <label>E-mail <input type="email" name="email" /></label>
+              <label>Telefone <input type="text" name="telefone" /></label>
+              <label>Site <input type="text" name="site" /></label>
+              <label class="span-2">Observações <textarea name="observacoes" rows="3"></textarea></label>
+              <button type="submit" class="btn-primary span-2">✅ Salvar fornecedor</button>
+            </form>
+          </div>
+        </div>
+
+        <div id="sub-vinc" class="subtab-panel hidden">
+          <div class="card action-banner">
+            <div>
+              <strong>🔄 Sincronização Automática de Cotações</strong>
+              <p class="muted-text">Vincula automaticamente fornecedores que já enviaram propostas aos respectivos materiais.</p>
+            </div>
+            <button id="btn-sincronizar-vinc" class="btn-secondary">🔄 Sincronizar Agora</button>
+          </div>
+
+          <div class="master-detail">
+            <div class="card">
+              <h3>Novo Vínculo Manual</h3>
+              <form id="form-novo-vinculo" class="form-grid">
+                <label class="span-2">Material * <select name="material_id" id="vinc-mat-select" required></select></label>
+                <label class="span-2">Fornecedor * <select name="fornecedor_id" id="vinc-forn-select" required></select></label>
+                <label>Tipo de relação <select name="tipo_relacao" id="vinc-tipo-select"></select></label>
+                <label>Data da interação <input type="date" name="data_interacao" id="vinc-data-input" /></label>
+                <label>Fabricante ofertado <input type="text" name="fabricante_ofertado" /></label>
+                <label>Modelo ofertado <input type="text" name="modelo_ofertado" /></label>
+                <label class="span-2">Observações <textarea name="observacoes" rows="2"></textarea></label>
+                <button type="submit" class="btn-primary span-2">🔗 Salvar vínculo</button>
+              </form>
+            </div>
+
+            <div class="card table-container">
+              <table>
+                <thead>
+                  <tr><th>Material</th><th>Fornecedor</th><th>Relação</th><th>Fabricante</th><th>Data</th></tr>
+                </thead>
+                <tbody id="tabela-vinculos-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Placeholder para Cotações e Anexos -->
       <section id="view-placeholder" class="view">
         <div class="card">
           <h3 id="placeholder-titulo">Módulo em migração</h3>
-          <p class="muted-text">Esta aba será conectada aos próximos endpoints da API.</p>
+          <p class="muted-text">Esta aba será conectada nos próximos passos.</p>
         </div>
       </section>
     </main>
