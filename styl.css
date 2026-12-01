@@ -40,6 +40,7 @@ body {
   font-size: 1.12rem;
   background: linear-gradient(95deg, #fb923c, #38bdf8);
   -webkit-background-clip: text;
+  background-clip: text;
   -webkit-text-fill-color: transparent;
 }
 .brand p { font-size: 0.78rem; color: var(--text-muted); margin-top: 0.25rem; }
