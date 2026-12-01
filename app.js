@@ -1,4 +1,4 @@
-const API_URL = "http://127.0.0.1:8000/api";
+const API_URL = window.location.port === "8000" ? "/api" : "http://127.0.0.1:8000/api";
 
 const state = {
   page: 1,
@@ -31,6 +31,15 @@ const fmtBRL = (val) => {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "Sem cotação";
   return Number(val).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
+
+function lerArquivoComoBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Não foi possível ler o arquivo no navegador (feche o Excel se estiver aberto)."));
+    reader.readAsDataURL(file);
+  });
+}
 
 function showToast(msg, duration = 3500) {
   const el = document.getElementById("toast");
@@ -788,16 +797,23 @@ document.getElementById("form-import-base").addEventListener("submit", async (e)
 
   const textoOrig = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span> Enviando e importando planilha...`;
-  setFeedback("import-base-feedback", "", `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> e processando itens no banco...</span>`);
+  btn.innerHTML = `<span class="spinner"></span> Lendo e enviando planilha...`;
+  setFeedback("import-base-feedback", "", `<span class="spinner"></span> <span>Lendo <strong>${arq.name}</strong> e importando itens no banco...</span>`);
 
   try {
-    const fd = new FormData();
-    fd.append("arquivo", arq);
-    fd.append("nome_aba", document.getElementById("nome-aba-base").value || "Base de itens");
-    fd.append("sobrescrever_existentes", document.getElementById("sobrescrever-base").checked ? "true" : "false");
+    const fileBase64 = await lerArquivoComoBase64(arq);
+    const payload = {
+      filename: arq.name,
+      file_base64: fileBase64,
+      nome_aba: document.getElementById("nome-aba-base").value || "Base de itens",
+      sobrescrever_existentes: document.getElementById("sobrescrever-base").checked,
+    };
 
-    const resp = await fetch(`${API_URL}/gestao/materiais/importar-base`, { method: "POST", body: fd });
+    const resp = await fetch(`${API_URL}/gestao/materiais/importar-base-json`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
     const rawText = await resp.text();
     let data = {};
     try { data = JSON.parse(rawText); } catch { data = { detail: rawText || `Erro HTTP ${resp.status}` }; }
@@ -818,7 +834,7 @@ document.getElementById("form-import-base").addEventListener("submit", async (e)
     await carregarModuloCadastros();
     await carregarResumoEFiltros();
   } catch (err) {
-    setFeedback("import-base-feedback", "error", `❌ <span>Falha de conexão com o servidor (${err.message}).</span>`);
+    setFeedback("import-base-feedback", "error", `❌ <span>${err.message}</span>`);
   } finally {
     btn.disabled = false;
     btn.innerHTML = textoOrig;
@@ -986,19 +1002,26 @@ document.getElementById("form-import-cotacao").addEventListener("submit", async 
 
   const textoOrig = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span> Enviando e processando cotação...`;
-  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> e lendo propostas...</span>`);
+  btn.innerHTML = `<span class="spinner"></span> Lendo e processando cotação...`;
+  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Lendo <strong>${arq.name}</strong> e processando propostas...</span>`);
 
   try {
-    const fd = new FormData();
-    fd.append("arquivo", arq);
-    fd.append("processo", document.getElementById("proc-import-cotacao").value || "");
-    fd.append("data_cotacao", document.getElementById("data-import-cotacao").value || "");
-    fd.append("nome_aba", document.getElementById("nome-aba-cotacao").value || "");
-    fd.append("fornecedor_padrao", document.getElementById("forn-padrao-cotacao").value || "");
-    fd.append("criar_materiais_faltantes", document.getElementById("criar-mat-faltantes").checked ? "true" : "false");
+    const fileBase64 = await lerArquivoComoBase64(arq);
+    const payload = {
+      filename: arq.name,
+      file_base64: fileBase64,
+      processo: document.getElementById("proc-import-cotacao").value || "",
+      data_cotacao: document.getElementById("data-import-cotacao").value || "",
+      nome_aba: document.getElementById("nome-aba-cotacao").value || "",
+      fornecedor_padrao: document.getElementById("forn-padrao-cotacao").value || "",
+      criar_materiais_faltantes: document.getElementById("criar-mat-faltantes").checked,
+    };
 
-    const resp = await fetch(`${API_URL}/cotacoes/importar`, { method: "POST", body: fd });
+    const resp = await fetch(`${API_URL}/cotacoes/importar-json`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
     const rawText = await resp.text();
     let data = {};
     try { data = JSON.parse(rawText); } catch { data = { detail: rawText || `Erro HTTP ${resp.status}` }; }
@@ -1019,7 +1042,7 @@ document.getElementById("form-import-cotacao").addEventListener("submit", async 
     await carregarModuloCotacoes();
     await carregarResumoEFiltros();
   } catch (err) {
-    setFeedback("import-cot-feedback", "error", `❌ <span>Falha de conexão (${err.message}).</span>`);
+    setFeedback("import-cot-feedback", "error", `❌ <span>${err.message}</span>`);
   } finally {
     btn.disabled = false;
     btn.innerHTML = textoOrig;
