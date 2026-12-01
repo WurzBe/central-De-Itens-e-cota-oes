@@ -24,7 +24,8 @@ except ImportError:
     ThreadedConnectionPool = None
 
 try:
-    from pypdf import PdfReader
+    pypdf = __import__("pypdf")
+    PdfReader = getattr(pypdf, "PdfReader", None)
 except ImportError:
     PdfReader = None
 
