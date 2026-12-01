@@ -40,7 +40,6 @@ body {
   font-size: 1.12rem;
   background: linear-gradient(95deg, #fb923c, #38bdf8);
   -webkit-background-clip: text;
-  background-clip: text;
   -webkit-text-fill-color: transparent;
 }
 .brand p { font-size: 0.78rem; color: var(--text-muted); margin-top: 0.25rem; }
@@ -114,8 +113,9 @@ body {
   gap: 0.75rem;
   margin-bottom: 0.85rem;
 }
+.compact-2 { grid-template-columns: 2fr 1fr; }
 
-input, select {
+input, select, textarea {
   background: #121824;
   border: 1px solid var(--border);
   color: var(--text-main);
@@ -123,8 +123,9 @@ input, select {
   border-radius: 9px;
   font-size: 0.88rem;
   outline: none;
+  font-family: inherit;
 }
-input:focus, select:focus { border-color: var(--brand-blue); }
+input:focus, select:focus, textarea:focus { border-color: var(--brand-blue); }
 
 .toolbar {
   display: flex;
@@ -150,6 +151,26 @@ input:focus, select:focus { border-color: var(--brand-blue); }
   border-color: var(--brand-orange);
   color: #fb923c;
   font-weight: 600;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #f27527, #e06316);
+  color: #fff;
+  border: none;
+  padding: 0.68rem 1rem;
+  border-radius: 9px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-danger {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  padding: 0.55rem 0.9rem;
+  border-radius: 9px;
+  cursor: pointer;
+  margin-top: 0.5rem;
 }
 
 /* Master-Detail */
@@ -213,7 +234,7 @@ tbody tr { cursor: pointer; }
 tbody tr:hover { background: var(--bg-card-hover); }
 tbody tr.selected { background: rgba(242, 117, 39, 0.18); }
 
-/* Painel Ficha */
+/* Painel Ficha & Cadastros */
 .detail-column { position: sticky; top: 1rem; }
 .detail-header { display: flex; justify-content: space-between; gap: 0.75rem; align-items: start; }
 .detail-header h3 { font-size: 1.1rem; }
@@ -234,7 +255,18 @@ tbody tr.selected { background: rgba(242, 117, 39, 0.18); }
   margin: 0.85rem 0;
 }
 
-.tabs { display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border); margin: 1rem 0 0.75rem; }
+.kpi-row-5 {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0.65rem;
+  margin-bottom: 1rem;
+}
+
+.tabs { display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border); margin: 1rem 0 0.75rem; flex-wrap: wrap; }
+.main-subtabs { margin-bottom: 1rem; }
+.subtab-panel { display: none; }
+.subtab-panel.active { display: block; }
+
 .tab-btn {
   background: transparent;
   border: none;
@@ -244,6 +276,53 @@ tbody tr.selected { background: rgba(242, 117, 39, 0.18); }
   border-bottom: 2px solid transparent;
 }
 .tab-btn.active { color: #fb923c; border-bottom-color: var(--brand-orange); font-weight: 600; }
+
+.action-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 0.9rem;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.8rem;
+  margin-top: 0.75rem;
+}
+
+.form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+.form-grid input[type="text"],
+.form-grid input[type="email"],
+.form-grid input[type="date"],
+.form-grid input[type="file"],
+.form-grid select,
+.form-grid textarea {
+  width: 100%;
+}
+
+.span-2 { grid-column: span 2; }
+
+.checkbox-row {
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 0.5rem !important;
+  color: var(--text-main) !important;
+}
+
+.danger-zone {
+  margin-top: 1.2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
 
 .pagination {
   display: flex;
@@ -262,10 +341,15 @@ tbody tr.selected { background: rgba(242, 117, 39, 0.18); }
   padding: 0.75rem 1.1rem;
   border-radius: 10px;
   font-size: 0.88rem;
+  z-index: 999;
 }
 
 @media (max-width: 1024px) {
   .app-layout { grid-template-columns: 1fr; }
   .master-detail { grid-template-columns: 1fr; }
-  .filter-bar { grid-template-columns: 1fr; }
+  .filter-bar, .compact-2 { grid-template-columns: 1fr; }
+  .kpi-row-5 { grid-template-columns: repeat(2, 1fr); }
+  .form-grid { grid-template-columns: 1fr; }
+  .span-2 { grid-column: span 1; }
+  .action-banner { flex-direction: column; align-items: flex-start; }
 }
