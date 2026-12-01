@@ -321,6 +321,67 @@ APLICACOES = ["", "Água potável", "Esgoto", "Drenagem", "Industrial", "Outra"]
 STATUS_MAT = ["Em revisão", "Validado", "Inativo"]
 
 
+def _eh_ruido_ou_cabecalho_generico(texto: str) -> bool:
+    t = re.sub(r"\s+", " ", (texto or "")).strip()
+    if not t:
+        return True
+    low = _norm_sem_acento(t)
+
+    if re.search(r"https?://|www\.|@\w+\.\w+", low):
+        return True
+    if re.search(r"\b(cnpj|ie|fone|telefone|celular|e-?mail|representante|gerente|obra|att\.?|sua ref|nossa ref|assunto|data)\b\s*[:\-–]?", low):
+        return True
+    if re.fullmatch(r"(valvula de controle|valvula gaveta|valvula borboleta|valvula|item|tag|descricao|qtde|qtd|rs unitario|r\$ unitario|rs total|r\$ total|prazo)", low):
+        return True
+    if low.startswith((
+        "condicoes de fornecimento",
+        "validade de proposta",
+        "cond. pagto",
+        "condicao de pagamento",
+        "frete:",
+        "impostos:",
+        "icms:",
+        "pis/cofins",
+        "substituicao tributaria",
+        "diferencial de aliquota",
+        "atencao:",
+        "politica de cobranca",
+        "multas por cancelamento",
+        "observacoes:",
+        "para:",
+    )):
+        return True
+    return False
+
+
+def _validar_item_minimo(
+    descricao: str,
+    dn: str = "",
+    de: str = "",
+    preco_unitario: Optional[float] = None,
+    exigir_preco: bool = False,
+):
+    desc = re.sub(r"\s+", " ", (descricao or "")).strip(" -–|;:")
+    if not desc or len(desc) < 8 or _eh_ruido_ou_cabecalho_generico(desc):
+        return False, "Descrição ausente, muito curta ou corresponde a cabeçalho/condição comercial."
+
+    low = _norm_sem_acento(desc)
+    tem_substantivo_item = bool(re.search(
+        r"\b(valvula|tubo|curva|te|luva|flange|registro|ventosa|hidrometro|macromedidor|bomba|motobomba|atuador|junta|anel|parafuso|chumbador|cabo|disjuntor|quadro|painel|concreto|argamassa|cimento|bloco|tampa|grade|grelha|manometro|sensor|transmissor|servico|ensaio|laudo|projeto|instalacao|locacao)\b",
+        low,
+    ))
+    if not tem_substantivo_item and len(desc.split()) < 4:
+        return False, "Item sem identificação clara de equipamento/material."
+
+    if re.fullmatch(r"(?:dn|de|ø)\s*\d+.*", low) and not dn and not de:
+        return False, "Contém apenas dimensão (DN/DE) sem identificação completa do item."
+
+    if exigir_preco and (preco_unitario is None or preco_unitario <= 0):
+        return False, "Item sem preço unitário válido."
+
+    return True, ""
+
+
 def extrair_specs_descricao(descricao: str):
     desc_s = str(descricao).strip()
     m_dn = re.search(r"\bDN\s*(\d+(?:\s*x\s*\d+)?)", desc_s, re.IGNORECASE)
@@ -332,100 +393,97 @@ def extrair_specs_descricao(descricao: str):
     m_pn = re.search(r"\bPN\s*(\d+)", desc_s, re.IGNORECASE)
     pn_val = f"PN{m_pn.group(1)}" if m_pn else ""
 
-    u = desc_s.upper()
-    sufixo_match = re.search(
-        r"(?:[-–/,(]|\b)\s*(F\.?G\.?|F°G°|F\.?F\.?D\.?|F°F°|FFD|FD|FC|FF|INOX|PEAD|CPVC|PVC|DEFOFO|PPR|PP|PTFE|EPDM|NBR|LATÃO|LATAO|BRONZE|COBRE|ALUM[ÍI]NIO|ALUMINIO|PRFV|GRP)[\s)\].]*$",
-        u,
-    )
-    sufixo = sufixo_match.group(1).replace(".", "").replace("°", "") if sufixo_match else ""
+    u = _norm_sem_acento(desc_s).upper()
 
-    if re.search(r"\b(ART|RRT|SERVI[ÇC]O|SERVICOS|M[ÃA]O DE OBRA|MAO DE OBRA|LOCA[ÇC][ÃA]O|LOCACAO|ENSAIO|LAUDO|PROJETO|INSTALA[ÇC][ÃA]O|INSTALACAO|MANUTEN[ÇC][ÃA]O|MANUTENCAO|TOPOGRAFIA|SONDAGEM|TRANSPORTE|FRETE)\b", u):
+    if re.search(r"\b(ART|RRT|SERVICO|SERVICOS|MAO DE OBRA|LOCACAO|ENSAIO|LAUDO|PROJETO|INSTALACAO|MANUTENCAO|TOPOGRAFIA|SONDAGEM)\b", u):
         cat_val = "Serviços / Engenharia"
-    elif u.startswith(("TUBO", "ELETRODUTO", "MANGUEIRA", "MANGOTE")) or re.search(r"\bTUBO\b", u):
+    elif re.search(r"\b(TUBO|ELETRODUTO|MANGUEIRA|MANGOTE)\b", u):
         cat_val = "Tubos"
-    elif u.startswith(("CURVA", "TÊ", "TE ", "LUVA", "TOCO", "EXTREMIDADE", "REDUÇÃO", "REDUCAO", "UNIÃO", "UNIAO", "FLANGE", "NIPLE", "BUCHA", "CAP", "TAMPÃO", "TAMPAO", "ADAPTADOR", "COLAR", "CRUZETA", "Y ", "JUNTA DE DESMONTAGEM", "JUNTA TRAVADA", "JUNTA GIBAUT", "JUNTA GIBAULT")):
+    elif re.search(r"\b(CURVA|TE|LUVA|TOCO|EXTREMIDADE|REDUCAO|UNIAO|FLANGE|NIPLE|BUCHA|CAP|TAMPAO|ADAPTADOR|COLAR|CRUZETA|JUNTA DE DESMONTAGEM|JUNTA TRAVADA|JUNTA GIBAUT|JUNTA GIBAULT)\b", u):
         cat_val = "Conexões"
-    elif u.startswith(("VÁLVULA", "VALVULA", "REGISTRO", "TAMPA", "VENTOSA", "RETENÇÃO", "RETENCAO")) or re.search(r"\b(V[ÁA]LVULA|VALVULA|REGISTRO|VENTOSA)\b", u):
+    elif re.search(r"\b(VALVULA|REGISTRO|VENTOSA|RETENCAO)\b", u):
         cat_val = "Válvulas"
-    elif u.startswith(("MEDIDOR", "HIDRÔMETRO", "HIDROMETRO", "MACROMEDIDOR", "ROTÂMETRO", "ROTAMETRO", "CALHA PARSHALL")) or "MEDIDOR DE VAZ" in u:
+    elif re.search(r"\b(MEDIDOR|HIDROMETRO|MACROMEDIDOR|ROTAMETRO|CALHA PARSHALL)\b", u):
         cat_val = "Medidores"
-    elif u.startswith(("MANÔMETRO", "MANOMETRO", "SENSOR", "TRANSMISSOR", "PRESSOSTATO", "CHAVE DE NÍVEL", "CHAVE DE NIVEL", "TERMÔMETRO", "TERMOMETRO")):
+    elif re.search(r"\b(MANOMETRO|SENSOR|TRANSMISSOR|PRESSOSTATO|CHAVE DE NIVEL|TERMOMETRO)\b", u):
         cat_val = "Instrumentação"
-    elif u.startswith(("BOMBA", "MOTOBOMBA")):
+    elif re.search(r"\b(BOMBA|MOTOBOMBA)\b", u):
         cat_val = "Bombas"
-    elif u.startswith("ATUADOR"):
+    elif re.search(r"\bATUADOR\b", u):
         cat_val = "Atuadores"
-    elif re.search(r"\b(JUNTA DE VEDA[ÇC][ÃA]O|ANEL|GAXETA|PARAFUSO|PORCA|ARRUELA|CHUMBADOR|ESTOJO|ABRA[ÇC]ADEIRA|VEDA ROSCA)\b", u):
+    elif re.search(r"\b(JUNTA DE VEDACAO|ANEL|GAXETA|PARAFUSO|PORCA|ARRUELA|CHUMBADOR|ESTOJO|ABRACADEIRA|VEDA ROSCA)\b", u):
         cat_val = "Vedação e Fixação"
-    elif re.search(r"\b(CABO|FIO|DISJUNTOR|QUADRO EL[ÉE]TRICO|PAINEL EL[ÉE]TRICO|INVERSOR|SOFT STARTER|CONTATOR|REL[ÉE]|LUMIN[ÁA]RIA|POSTE)\b", u):
+    elif re.search(r"\b(CABO|FIO|DISJUNTOR|QUADRO ELETRICO|PAINEL ELETRICO|INVERSOR|SOFT STARTER|CONTATOR|RELE|LUMINARIA|POSTE)\b", u):
         cat_val = "Materiais elétricos"
     elif re.search(r"\b(LINHA DE VIDA|TRAVA[- ]QUEDAS|GUARDA[- ]CORPO|ESCADA MARINHEIRO|EPI)\b", u):
         cat_val = "Segurança / Acesso"
-    elif re.search(r"\b(CONCRETO|ARGAMASSA|CIMENTO|BRITA|AREIA|BLOCO|TIJOLO|VERGALH[ÃA]O|CA-50|CA-60|MADEIRA|COMPENSADO|IMPERMEABILIZANTE|TINTA)\b", u):
+    elif re.search(r"\b(CONCRETO|ARGAMASSA|CIMENTO|BRITA|AREIA|BLOCO|TIJOLO|VERGALHAO|CA-50|CA-60|MADEIRA|COMPENSADO|IMPERMEABILIZANTE|TINTA)\b", u):
         cat_val = "Materiais Civis"
     else:
         cat_val = ""
 
-    if sufixo == "FG" or "GALVANIZADO" in u or "FERRO GALV" in u or "AÇO GALV" in u or "ACO GALV" in u or re.search(r"\b(FG|F\.G\.|F°G°)\b", u):
-        mat_val = "Ferro galvanizado"
-    elif sufixo == "FC" or "FERRO CINZENTO" in u or "FUNDIDO CINZENTO" in u:
+    primeira_parte = re.split(r"\s+—\s+|\n", desc_s, maxsplit=1)[0]
+    u_head = _norm_sem_acento(primeira_parte).upper()
+
+    if "FERRO FUNDIDO NODULAR" in u_head or "GS400-15" in u_head or "ASTM A 536" in u_head or "ASTM A536" in u_head or "FERRO FUNDIDO DUCTIL" in u_head or re.search(r"\b(FFD|FD|FF)\b", u_head):
+        mat_val = "Ferro fundido dúctil"
+    elif "FERRO FUNDIDO CINZENTO" in u_head or "FUNDIDO CINZENTO" in u_head or re.search(r"\bFC\b", u_head):
         mat_val = "Ferro fundido cinzento"
-    elif sufixo in ("FD", "FFD", "FF") or "FERRO FUNDIDO" in u or "DÚCTIL" in u or "DUCTIL" in u or re.search(r"\b(FD|FFD|F\.F\.D\.|F°F°)\b", u):
-        mat_val = "Ferro fundido dúctil"
-    elif sufixo in ("LATÃO", "LATAO") or "LATÃO" in u or "LATAO" in u:
-        mat_val = "Latão"
-    elif sufixo == "BRONZE" or "BRONZE" in u:
-        mat_val = "Bronze"
-    elif sufixo == "COBRE" or "COBRE" in u:
-        mat_val = "Cobre"
-    elif sufixo in ("ALUMÍNIO", "ALUMINIO") or "ALUMÍNIO" in u or "ALUMINIO" in u:
-        mat_val = "Alumínio"
-    elif sufixo == "INOX" or "INOX" in u or re.search(r"\bAISI\s*3(04|16)L?\b", u):
-        mat_val = "Aço inoxidável"
-    elif "AÇO CARBONO" in u or "ACO CARBONO" in u or re.search(r"\b(A[ÇC]O|ASTM\s*A36|ASTM\s*A53|CA-50|CA-60)\b", u):
+    elif "GALVANIZADO" in u_head or "FERRO GALV" in u_head or "ACO GALV" in u_head or re.search(r"\bFG\b", u_head):
+        mat_val = "Ferro galvanizado"
+    elif "ACO CARBONO" in u_head or re.search(r"\b(ASTM\s*A36|ASTM\s*A53|CA-50|CA-60)\b", u_head):
         mat_val = "Aço carbono"
-    elif sufixo == "PEAD" or "PEAD" in u or "POLIETILENO" in u or re.search(r"\bPE\s*(80|100)\b", u):
+    elif "INOX" in u_head or re.search(r"\bAISI\s*3(04|16)L?\b", u_head):
+        mat_val = "Aço inoxidável"
+    elif "PEAD" in u_head or "POLIETILENO" in u_head or re.search(r"\bPE\s*(80|100)\b", u_head):
         mat_val = "PEAD"
-    elif sufixo == "CPVC" or "CPVC" in u:
+    elif "CPVC" in u_head:
         mat_val = "CPVC"
-    elif sufixo == "PPR" or "PPR" in u:
+    elif "PPR" in u_head:
         mat_val = "PPR"
-    elif sufixo == "PP" or "POLIPROPILENO" in u or re.search(r"\bPP\b", u):
+    elif "POLIPROPILENO" in u_head or re.search(r"\bPP\b", u_head):
         mat_val = "Polipropileno (PP)"
-    elif sufixo == "PTFE" or "PTFE" in u or "TEFLON" in u:
-        mat_val = "PTFE / Teflon"
-    elif sufixo in ("EPDM", "NBR") or re.search(r"\b(EPDM|NBR|NEOPRENE|VITON|BORRACHA|ELAST[ÔO]MERO)\b", u):
-        mat_val = "Elastômero / Borracha"
-    elif sufixo in ("PRFV", "GRP") or "PRFV" in u or "FIBRA DE VIDRO" in u:
-        mat_val = "PRFV / Fibra de vidro"
-    elif sufixo in ("PVC", "DEFOFO") or "PVC" in u or "DEFOFO" in u or re.search(r"\bPBA\b", u):
+    elif "DEFOFO" in u_head or re.search(r"\b(PVC|MPVC|PVC[- ]?O)\b", u_head):
         mat_val = "PVC"
-    elif re.search(r"\b(CONCRETO|ARGAMASSA|CIMENTO)\b", u):
+    elif "BRONZE" in u_head:
+        mat_val = "Bronze"
+    elif "LATAO" in u_head:
+        mat_val = "Latão"
+    elif "COBRE" in u_head:
+        mat_val = "Cobre"
+    elif "ALUMINIO" in u_head:
+        mat_val = "Alumínio"
+    elif "PRFV" in u_head or "FIBRA DE VIDRO" in u_head:
+        mat_val = "PRFV / Fibra de vidro"
+    elif re.search(r"\b(CONCRETO|ARGAMASSA|CIMENTO)\b", u_head):
         mat_val = "Concreto / Argamassa"
-    elif re.search(r"\b(MADEIRA|COMPENSADO|PINUS|EUCALIPTO)\b", u):
+    elif re.search(r"\b(MADEIRA|COMPENSADO|PINUS|EUCALIPTO)\b", u_head):
         mat_val = "Madeira"
-    elif re.search(r"\bFERRO\b", u):
-        mat_val = "Ferro fundido dúctil"
     else:
-        mat_val = ""
+        if "FERRO FUNDIDO NODULAR" in u or "GS400-15" in u or "ASTM A 536" in u or "ASTM A536" in u or "FERRO FUNDIDO DUCTIL" in u:
+            mat_val = "Ferro fundido dúctil"
+        elif "DEFOFO" in u or re.search(r"\b(PVC|MPVC|PVC[- ]?O)\b", u):
+            mat_val = "PVC"
+        elif "PEAD" in u or "POLIETILENO" in u or re.search(r"\bPE\s*(80|100)\b", u):
+            mat_val = "PEAD"
+        elif "CPVC" in u:
+            mat_val = "CPVC"
+        elif "PPR" in u:
+            mat_val = "PPR"
+        elif "ACO CARBONO" in u:
+            mat_val = "Aço carbono"
+        elif "INOX" in u and cat_val not in ("Válvulas", "Bombas", "Conexões"):
+            mat_val = "Aço inoxidável"
+        else:
+            mat_val = ""
 
     aplic_val = ""
     pn_num = int(m_pn.group(1)) if m_pn else 0
-
-    if re.search(
-        r"\b(ESGOTO|COLETOR|INTERCEPTOR|EMISS[ÁA]RIO|FOSSA|CAIXA DE GORDURA|CAIXA SIFONADA|RALO SIFONADO|PO[ÇC]O DE VISITA|POCO DE VISITA|PV\b|TIL\b|OCRE|SN\s*[248]|S[ÉE]RIE NORMAL|SERIE NORMAL|NBR\s*7362|NBR\s*5688|TRITURADORA)\b",
-        u,
-    ):
+    if re.search(r"\b(ESGOTO|COLETOR|INTERCEPTOR|EMISSARIO|FOSSA|CAIXA DE GORDURA|CAIXA SIFONADA|RALO SIFONADO|POCO DE VISITA|PV\b|TIL\b|OCRE|SN\s*[248]|SERIE NORMAL|NBR\s*7362|NBR\s*5688|TRITURADORA)\b", u):
         aplic_val = "Esgoto"
-    elif re.search(
-        r"\b(DRENAGEM|[ÁA]GUAS PLUVIAIS|AGUAS PLUVIAIS|PLUVIAL|GALERIA|BOCA DE LOBO|GRELHA|PA-?[123]|NBR\s*8890)\b",
-        u,
-    ):
+    elif re.search(r"\b(DRENAGEM|AGUAS PLUVIAIS|PLUVIAL|GALERIA|BOCA DE LOBO|GRELHA|PA-?[123]|NBR\s*8890)\b", u):
         aplic_val = "Drenagem"
-    elif re.search(
-        r"\b([ÁA]GUA POT[ÁA]VEL|AGUA POTAVEL|[ÁA]GUA FRIA|AGUA FRIA|ADUTORA|RAMAL PREDIAL|CAVALETE|HIDR[ÔO]METRO|HIDROMETRO|MACROMEDIDOR|VENTOSA|HIDRANTE|DEFOFO|PBA|MPVC|PVC[- ]?O|PVC AZUL|PEAD AZUL|SOLD[ÁA]VEL|SOLDAVEL|NBR\s*5647|NBR\s*5648|NBR\s*7665|NBR\s*15561|NBR\s*15750|CLASSE\s*(12|15|20))\b",
-        u,
-    ) or mat_val in ("PPR", "CPVC") or pn_num >= 10:
+    elif re.search(r"\b(AGUA POTAVEL|AGUA FRIA|ADUTORA|RAMAL PREDIAL|CAVALETE|HIDROMETRO|MACROMEDIDOR|VENTOSA|HIDRANTE|DEFOFO|MPVC|PVC[- ]?O|PVC AZUL|PEAD AZUL|SOLDAVEL|NBR\s*5647|NBR\s*5648|NBR\s*7665|NBR\s*15561|NBR\s*15750|CLASSE\s*(12|15|20))\b", u) or mat_val in ("PPR", "CPVC") or pn_num >= 10:
         aplic_val = "Água potável"
 
     return dn_val, de_val, pn_val, mat_val, cat_val, aplic_val
@@ -639,7 +697,9 @@ def _parse_itens_de_texto_cotacao(texto: str):
 
         matches = list(num_re.finditer(ln))
         if not matches:
-            if len(ln) >= 2 and not re.fullmatch(r"R\$\s*", ln, re.IGNORECASE):
+            if len(ln) >= 2 and not re.fullmatch(r"R\$\s*", ln, re.IGNORECASE) and not _eh_ruido_ou_cabecalho_generico(ln):
+                if re.search(r"\b(valvula|tubo|curva|te|luva|flange|registro|ventosa|hidrometro|bomba|junta|serie)\b", low) and not re.search(r"\bDN\s*\d+", ln, re.IGNORECASE):
+                    especificacao_base = ln
                 bloco_desc.append(ln)
                 if len(bloco_desc) > 10:
                     bloco_desc.pop(0)
@@ -702,6 +762,9 @@ def _parse_itens_de_texto_cotacao(texto: str):
             desc_inline,
             flags=re.IGNORECASE,
         ).strip(" -–|;:")
+
+        if re.fullmatch(r"(?:DN|DE|Ø)\s*\d+.*", desc_inline, re.IGNORECASE) and especificacao_base:
+            desc_inline = f"{especificacao_base} - {desc_inline}"
 
         partes_desc = [p for p in bloco_desc if not re.fullmatch(r"\d{1,3}", p)]
         if desc_inline and not re.fullmatch(r"\d+(?:[.,]\d+)?", desc_inline):
@@ -1454,6 +1517,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
 
         nome_arq = (body.filename or "").lower()
         registros = []
+        avisos_nao_adicionados = []
 
         if nome_arq.endswith(".json"):
             parsed = json.loads(conteudo.decode("utf-8", errors="ignore"))
@@ -1462,17 +1526,21 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 if not isinstance(obj, dict):
                     continue
                 desc_val = str(obj.get("descricao") or obj.get("discriminacao") or obj.get("material") or "").strip()
-                if not desc_val:
-                    continue
                 cod_limpo = _limpar_codigo_numerico(obj.get("codigo") or obj.get("item") or "")
-                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val)
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val) if desc_val else ("", "", "", "", "", "")
+                dn_v = str(obj.get("dn") or "").strip() or dn_a
+                de_v = str(obj.get("de") or "").strip() or de_a
+                ok_item, motivo = _validar_item_minimo(desc_val, dn_v, de_v, exigir_preco=False)
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": desc_val or cod_limpo or "Sem descrição", "motivo": motivo})
+                    continue
                 registros.append({
                     "codigo": cod_limpo,
                     "descricao": desc_val,
                     "categoria": str(obj.get("categoria") or "").strip() or cat_a,
                     "material_fabricacao": _mapear_sigla_material(obj.get("material_fabricacao") or obj.get("material")) or str(obj.get("material_fabricacao") or "").strip() or mat_a,
-                    "dn": str(obj.get("dn") or "").strip() or dn_a,
-                    "de": str(obj.get("de") or "").strip() or de_a,
+                    "dn": dn_v,
+                    "de": de_v,
                     "pn": str(obj.get("pn") or "").strip() or pn_a,
                     "aplicacao": str(obj.get("aplicacao") or "").strip() or aplic_a,
                     "descricao_tecnica": str(obj.get("descricao_tecnica") or obj.get("unidade") or "").strip(),
@@ -1480,6 +1548,10 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
         elif nome_arq.endswith(".txt"):
             for it in _parse_itens_de_texto_cotacao(conteudo.decode("utf-8", errors="ignore")):
                 dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(it["descricao"])
+                ok_item, motivo = _validar_item_minimo(it["descricao"], dn_a, de_a, exigir_preco=False)
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": it["descricao"], "motivo": motivo})
+                    continue
                 registros.append({
                     "codigo": it["codigo"],
                     "descricao": it["descricao"],
@@ -1502,16 +1574,23 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 raise HTTPException(status_code=400, detail="Coluna 'Descrição' não encontrada no CSV.")
             for _, r in df.iterrows():
                 desc_val = str(r[col_desc]).strip() if pd.notna(r[col_desc]) else ""
-                if not desc_val:
+                cod_v = _limpar_codigo_numerico(r[col_cod]) if col_cod and pd.notna(r[col_cod]) else ""
+                if not desc_val and not cod_v:
                     continue
-                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val)
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val) if desc_val else ("", "", "", "", "", "")
+                dn_v = (str(r[col_dn]).strip() if col_dn and pd.notna(r[col_dn]) else "") or dn_a
+                de_v = (str(r[col_de]).strip() if col_de and pd.notna(r[col_de]) else "") or de_a
+                ok_item, motivo = _validar_item_minimo(desc_val, dn_v, de_v, exigir_preco=False)
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": desc_val or cod_v or "Sem descrição", "motivo": motivo})
+                    continue
                 registros.append({
-                    "codigo": _limpar_codigo_numerico(r[col_cod]) if col_cod and pd.notna(r[col_cod]) else "",
+                    "codigo": cod_v,
                     "descricao": desc_val,
                     "categoria": cat_a,
                     "material_fabricacao": mat_a,
-                    "dn": (str(r[col_dn]).strip() if col_dn and pd.notna(r[col_dn]) else "") or dn_a,
-                    "de": (str(r[col_de]).strip() if col_de and pd.notna(r[col_de]) else "") or de_a,
+                    "dn": dn_v,
+                    "de": de_v,
                     "pn": pn_a,
                     "aplicacao": (str(r[col_aplic]).strip() if col_aplic and pd.notna(r[col_aplic]) else "") or aplic_a,
                     "descricao_tecnica": "",
@@ -1532,7 +1611,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     )
             df_raw = xl.parse(sheet_name=aba_alvo, header=None)
             if df_raw.empty:
-                return {"inseridos": 0, "atualizados": 0, "ignorados": 0, "linhas_lidas": 0}
+                return {"inseridos": 0, "atualizados": 0, "ignorados": 0, "linhas_lidas": 0, "avisos_nao_adicionados": []}
 
             header_idx = None
             for idx, row in df_raw.iterrows():
@@ -1571,16 +1650,26 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
 
             for _, r in df.iterrows():
                 desc_val = str(r[col_desc]).strip() if pd.notna(r[col_desc]) else ""
-                if not desc_val or _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "lista base de itens"):
-                    continue
                 cod_limpo = _limpar_codigo_numerico(r[col_cod] if col_cod and col_cod in df.columns else None)
+                if not desc_val and not cod_limpo:
+                    continue
+                if _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "lista base de itens"):
+                    continue
                 sigla_mat = str(r[col_mat]).strip() if (col_mat and pd.notna(r[col_mat])) else ""
                 unid_limpa = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid])) else ""
                 dn_col_v = str(r[col_dn]).strip() if (col_dn and pd.notna(r[col_dn])) else ""
                 de_col_v = str(r[col_de]).strip() if (col_de and pd.notna(r[col_de])) else ""
                 aplic_col_v = str(r[col_aplic]).strip() if (col_aplic and pd.notna(r[col_aplic])) else ""
 
-                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val)
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val) if desc_val else ("", "", "", "", "", "")
+                dn_v = dn_col_v or dn_a
+                de_v = de_col_v or de_a
+
+                ok_item, motivo = _validar_item_minimo(desc_val, dn_v, de_v, exigir_preco=False)
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": desc_val or cod_limpo or "Sem descrição", "motivo": motivo})
+                    continue
+
                 mat_map = _mapear_sigla_material(sigla_mat) or mat_a
                 if sigla_mat.upper() == "SER" and not cat_a:
                     cat_a = "Serviços / Engenharia"
@@ -1589,8 +1678,8 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     "descricao": desc_val,
                     "categoria": cat_a,
                     "material_fabricacao": mat_map,
-                    "dn": dn_col_v or dn_a,
-                    "de": de_col_v or de_a,
+                    "dn": dn_v,
+                    "de": de_v,
                     "pn": pn_a,
                     "aplicacao": aplic_col_v or aplic_a,
                     "descricao_tecnica": f"Unidade base: {unid_limpa}" if unid_limpa else "",
@@ -1636,7 +1725,13 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
             else:
                 ignorados += 1
 
-        return {"inseridos": inseridos, "atualizados": atualizados, "ignorados": ignorados, "linhas_lidas": len(registros)}
+        return {
+            "inseridos": inseridos,
+            "atualizados": atualizados,
+            "ignorados": ignorados + len(avisos_nao_adicionados),
+            "linhas_lidas": len(registros) + len(avisos_nao_adicionados),
+            "avisos_nao_adicionados": avisos_nao_adicionados,
+        }
     except HTTPException:
         raise
     except Exception as exc:
@@ -1745,7 +1840,6 @@ def sincronizar_vinculos():
     return {"criados": len(pares)}
 
 
-# --- Módulo Cotações & Preços ---
 @app.get("/api/cotacoes")
 def listar_cotacoes(q: str = ""):
     df = read("""
@@ -1923,6 +2017,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
         frete_detectado = frete_informado
         forn_detectado = forn_informado
         registros_cot = []
+        avisos_nao_adicionados = []
 
         if nome_arq.endswith(".pdf"):
             texto_pdf = _extrair_texto_pdf(conteudo)
@@ -1934,6 +2029,14 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                 forn_detectado = _extrair_fornecedor_texto(texto_pdf) or Path(body.filename or "Fornecedor PDF").stem
 
             for it in _parse_itens_de_texto_cotacao(texto_pdf):
+                ok_item, motivo = _validar_item_minimo(
+                    it["descricao"],
+                    preco_unitario=it["preco_unitario"],
+                    exigir_preco=True,
+                )
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": it["descricao"], "motivo": motivo})
+                    continue
                 registros_cot.append({
                     "codigo": it["codigo"],
                     "descricao": it["descricao"],
@@ -1950,7 +2053,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
             if not registros_cot:
                 raise HTTPException(
                     status_code=400,
-                    detail="Não foi possível identificar linhas de itens e preços no PDF (pode ser escaneado/imagem sem OCR instalado ou sem texto selecionável). Use importação manual ou planilha.",
+                    detail="Não foi possível identificar itens válidos com preço no PDF (pode ser escaneado/imagem sem OCR instalado ou sem texto selecionável). Use importação manual ou planilha.",
                 )
 
         elif nome_arq.endswith(".txt"):
@@ -1963,6 +2066,14 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                 forn_detectado = _extrair_fornecedor_texto(texto_txt) or Path(body.filename or "Fornecedor TXT").stem
 
             for it in _parse_itens_de_texto_cotacao(texto_txt):
+                ok_item, motivo = _validar_item_minimo(
+                    it["descricao"],
+                    preco_unitario=it["preco_unitario"],
+                    exigir_preco=True,
+                )
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": it["descricao"], "motivo": motivo})
+                    continue
                 registros_cot.append({
                     "codigo": it["codigo"],
                     "descricao": it["descricao"],
@@ -1994,19 +2105,27 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
             for obj in lista_itens:
                 if not isinstance(obj, dict):
                     continue
+                desc_v = str(obj.get("descricao") or obj.get("material") or "").strip()
                 preco_u = _parse_preco(obj.get("preco_unitario") or obj.get("preco") or obj.get("valor_unitario") or obj.get("valor"))
-                if preco_u is None:
-                    continue
                 qtd_v = _parse_preco(obj.get("quantidade") or obj.get("qtd")) or 1.0
                 f_item = str(obj.get("frete") or frete_detectado or "").strip().upper()
                 forn_item = str(obj.get("fornecedor") or forn_detectado or "").strip()
-                if not forn_item:
+                dn_v = str(obj.get("dn") or "").strip()
+                de_v = str(obj.get("de") or "").strip()
+
+                ok_item, motivo = _validar_item_minimo(desc_v, dn_v, de_v, preco_unitario=preco_u, exigir_preco=True)
+                if not ok_item:
+                    avisos_nao_adicionados.append({"item": desc_v or "Item sem descrição", "motivo": motivo})
                     continue
+                if not forn_item:
+                    avisos_nao_adicionados.append({"item": desc_v, "motivo": "Fornecedor não informado para o item."})
+                    continue
+
                 registros_cot.append({
                     "codigo": _limpar_codigo_numerico(obj.get("codigo") or obj.get("item") or ""),
-                    "descricao": str(obj.get("descricao") or obj.get("material") or "").strip(),
-                    "dn": str(obj.get("dn") or "").strip(),
-                    "de": str(obj.get("de") or "").strip(),
+                    "descricao": desc_v,
+                    "dn": dn_v,
+                    "de": de_v,
                     "quantidade": qtd_v,
                     "unidade": str(obj.get("unidade") or obj.get("unid") or "un").strip() or "un",
                     "fornecedor": forn_item,
@@ -2117,9 +2236,15 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                         qtd_val = q_num
 
                 if cols_preco_forn:
+                    algum_preco = False
                     for c_nome, nome_forn in cols_preco_forn:
                         pr = _parse_preco(r[c_nome])
                         if pr is not None:
+                            algum_preco = True
+                            ok_item, motivo = _validar_item_minimo(desc_val, dn_col_v, de_col_v, preco_unitario=pr, exigir_preco=True)
+                            if not ok_item:
+                                avisos_nao_adicionados.append({"item": desc_val or cod_limpo, "motivo": motivo})
+                                continue
                             registros_cot.append({
                                 "codigo": cod_limpo,
                                 "descricao": desc_val,
@@ -2132,24 +2257,32 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                                 "prazo_entrega": prazo_row,
                                 "frete": frete_row,
                             })
+                    if not algum_preco:
+                        avisos_nao_adicionados.append({"item": desc_val or cod_limpo, "motivo": "Sem preço válido na linha."})
                 else:
                     pr_dir = _parse_preco(r[col_preco]) if (col_preco and pd.notna(r[col_preco])) else None
                     nome_f_dir = str(r[col_forn]).strip() if (col_forn and pd.notna(r[col_forn])) else ""
                     if not nome_f_dir:
                         nome_f_dir = forn_detectado
-                    if pr_dir is not None and nome_f_dir:
-                        registros_cot.append({
-                            "codigo": cod_limpo,
-                            "descricao": desc_val,
-                            "dn": dn_col_v,
-                            "de": de_col_v,
-                            "quantidade": qtd_val,
-                            "unidade": unid_val,
-                            "fornecedor": nome_f_dir,
-                            "preco_unitario": pr_dir,
-                            "prazo_entrega": prazo_row,
-                            "frete": frete_row,
-                        })
+                    ok_item, motivo = _validar_item_minimo(desc_val, dn_col_v, de_col_v, preco_unitario=pr_dir, exigir_preco=True)
+                    if not ok_item:
+                        avisos_nao_adicionados.append({"item": desc_val or cod_limpo, "motivo": motivo})
+                        continue
+                    if not nome_f_dir:
+                        avisos_nao_adicionados.append({"item": desc_val or cod_limpo, "motivo": "Fornecedor não informado."})
+                        continue
+                    registros_cot.append({
+                        "codigo": cod_limpo,
+                        "descricao": desc_val,
+                        "dn": dn_col_v,
+                        "de": de_col_v,
+                        "quantidade": qtd_val,
+                        "unidade": unid_val,
+                        "fornecedor": nome_f_dir,
+                        "preco_unitario": pr_dir,
+                        "prazo_entrega": prazo_row,
+                        "frete": frete_row,
+                    })
 
         if not data_cot:
             data_cot = pd.Timestamp.today().strftime("%Y-%m-%d")
@@ -2177,7 +2310,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
         itens_criados = 0
         materiais_criados = 0
         materiais_atualizados = 0
-        linhas_ignoradas = 0
+        linhas_ignoradas = len(avisos_nao_adicionados)
 
         for reg in registros_cot:
             obs_item = f"Unidade: {reg['unidade']} | Processo: {proc_nome}"
@@ -2196,6 +2329,10 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
 
             if not mat_id:
                 linhas_ignoradas += 1
+                avisos_nao_adicionados.append({
+                    "item": reg.get("descricao", "Item"),
+                    "motivo": "Material não encontrado no cadastro e criação automática desativada.",
+                })
                 continue
 
             if acao_mat == "criado":
@@ -2236,6 +2373,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
             "materiais_criados": materiais_criados,
             "materiais_atualizados": materiais_atualizados,
             "linhas_ignoradas": linhas_ignoradas,
+            "avisos_nao_adicionados": avisos_nao_adicionados,
         }
     except HTTPException:
         raise
@@ -2244,7 +2382,6 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
         raise HTTPException(status_code=500, detail=f"Erro interno ao importar cotação: {type(exc).__name__}: {exc}")
 
 
-# --- Módulo Anexos & Backup (Base64) ---
 @app.get("/api/anexos")
 def listar_anexos(q: str = "", entidade_tipo: str = ""):
     df = read("SELECT * FROM anexos ORDER BY id DESC").fillna("")
