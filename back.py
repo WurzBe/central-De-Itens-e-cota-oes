@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -6,8 +7,9 @@ import unicodedata
 from pathlib import Path
 from typing import List, Optional
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 try:
@@ -16,6 +18,8 @@ try:
 except ImportError:
     psycopg2 = None
     ThreadedConnectionPool = None
+
+BASE_DIR = Path(__file__).resolve().parent
 
 app = FastAPI(title="Central de Suprimentos API")
 
@@ -27,7 +31,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-DB_LOCAL = Path(__file__).resolve().parent / "central.db"
+DB_LOCAL = BASE_DIR / "central.db"
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 USAR_POSTGRES = bool(DATABASE_URL)
 
@@ -105,6 +109,14 @@ def apenas_digitos(texto) -> str:
     if texto is None or (isinstance(texto, float) and pd.isna(texto)):
         return ""
     return "".join(ch for ch in str(texto) if ch.isdigit())
+
+
+def _decode_base64_file(b64_str: str) -> bytes:
+    if not b64_str:
+        return b""
+    if "," in b64_str and b64_str.startswith("data:"):
+        b64_str = b64_str.split(",", 1)[1]
+    return base64.b64decode(b64_str)
 
 
 def _parse_preco(val) -> Optional[float]:
@@ -303,6 +315,23 @@ class MaterialIn(BaseModel):
     descricao_tecnica: str = ""
     status: str = "Em revisão"
     forcar_similar: bool = False
+
+
+class ImportBaseJsonIn(BaseModel):
+    filename: str
+    file_base64: str
+    nome_aba: str = "Base de itens"
+    sobrescrever_existentes: bool = False
+
+
+class ImportCotacaoJsonIn(BaseModel):
+    filename: str
+    file_base64: str
+    processo: str = ""
+    data_cotacao: str = ""
+    nome_aba: str = ""
+    fornecedor_padrao: str = ""
+    criar_materiais_faltantes: bool = True
 
 
 class FornecedorIn(BaseModel):
@@ -628,20 +657,15 @@ def preencher_specs_pendentes():
     return {"atualizados": atualizados}
 
 
-@app.post("/api/gestao/materiais/importar-base")
-async def importar_base_itens(
-    arquivo: UploadFile = File(...),
-    nome_aba: str = Form("Base de itens"),
-    sobrescrever_existentes: str = Form("false"),
-):
-    sobrescrever = str(sobrescrever_existentes).strip().lower() in ("true", "1", "on", "sim")
-    conteudo = await arquivo.read()
+@app.post("/api/gestao/materiais/importar-base-json")
+def importar_base_itens_json(body: ImportBaseJsonIn):
+    conteudo = _decode_base64_file(body.file_base64)
     if not conteudo:
         raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
 
     try:
         xl = pd.ExcelFile(io.BytesIO(conteudo))
-        aba_alvo = (nome_aba or "").strip() or "Base de itens"
+        aba_alvo = (body.nome_aba or "").strip() or "Base de itens"
         if aba_alvo not in xl.sheet_names:
             aba_match = next((s for s in xl.sheet_names if _norm_sem_acento(s) == _norm_sem_acento(aba_alvo)), None)
             if aba_match:
@@ -745,7 +769,7 @@ async def importar_base_itens(
                 (reg["codigo"], reg["descricao"], reg["categoria"], reg["dn"], reg["pn"], reg["material_fabricacao"], reg["descricao_tecnica"]),
             )
             inseridos += 1
-        elif sobrescrever:
+        elif body.sobrescrever_existentes:
             mid_ex = int(existente.iloc[0]["id"])
             write(
                 """UPDATE materiais
@@ -995,30 +1019,22 @@ def criar_cotacao_manual(body: CotacaoManualIn):
     return {"ok": True, "cotacao_id": cot_id, "itens_inseridos": inseridos}
 
 
-@app.post("/api/cotacoes/importar")
-async def importar_cotacoes_planilha(
-    arquivo: UploadFile = File(...),
-    processo: str = Form(""),
-    data_cotacao: str = Form(""),
-    nome_aba: str = Form(""),
-    fornecedor_padrao: str = Form(""),
-    criar_materiais_faltantes: str = Form("true"),
-):
-    criar_mat = str(criar_materiais_faltantes).strip().lower() in ("true", "1", "on", "sim")
-    conteudo = await arquivo.read()
+@app.post("/api/cotacoes/importar-json")
+def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
+    conteudo = _decode_base64_file(body.file_base64)
     if not conteudo:
         raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
 
-    nome_arq = (arquivo.filename or "").lower()
-    data_cot = (data_cotacao or "").strip() or pd.Timestamp.today().strftime("%Y-%m-%d")
-    proc_nome = (processo or "").strip() or Path(arquivo.filename or "Importacao").stem
+    nome_arq = (body.filename or "").lower()
+    data_cot = (body.data_cotacao or "").strip() or pd.Timestamp.today().strftime("%Y-%m-%d")
+    proc_nome = (body.processo or "").strip() or Path(body.filename or "Importacao").stem
 
     try:
         if nome_arq.endswith(".csv"):
             df_raw = pd.read_csv(io.BytesIO(conteudo), header=None, sep=None, engine="python")
         else:
             xl = pd.ExcelFile(io.BytesIO(conteudo))
-            aba_alvo = (nome_aba or "").strip()
+            aba_alvo = (body.nome_aba or "").strip()
             if not aba_alvo:
                 aba_alvo = xl.sheet_names[0]
             elif aba_alvo not in xl.sheet_names:
@@ -1074,7 +1090,6 @@ async def importar_cotacoes_planilha(
     if not col_desc and not col_cod:
         raise HTTPException(status_code=400, detail="Não foi encontrada coluna de 'Descrição' ou 'Código/Item' na planilha.")
 
-    # Detecta colunas adicionais que pareçam preços de fornecedores (formato comparativo)
     cols_preco_forn = []
     for c in df.columns:
         if c in {col_cod, col_desc, col_qtd, col_unid, col_forn, col_preco}:
@@ -1098,7 +1113,7 @@ async def importar_cotacoes_planilha(
 
     write(
         "INSERT INTO cotacoes(processo, data_cotacao, observacoes) VALUES(?,?,?)",
-        (proc_nome, data_cot, f"Importado de {arquivo.filename or 'planilha'}"),
+        (proc_nome, data_cot, f"Importado de {body.filename or 'planilha'}"),
     )
     df_cot = read(
         "SELECT id FROM cotacoes WHERE processo=? AND data_cotacao=? ORDER BY id DESC LIMIT 1",
@@ -1123,7 +1138,7 @@ async def importar_cotacoes_planilha(
             mat_id = by_desc.get(norm(desc_val))
 
         if not mat_id:
-            if criar_mat and desc_val:
+            if body.criar_materiais_faltantes and desc_val:
                 dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
                 cod_inserir = cod_val or None
                 if cod_inserir and norm(cod_inserir) in by_cod:
@@ -1162,7 +1177,7 @@ async def importar_cotacoes_planilha(
             pr_dir = _parse_preco(r[col_preco]) if (col_preco and pd.notna(r[col_preco])) else None
             nome_f_dir = str(r[col_forn]).strip() if (col_forn and pd.notna(r[col_forn])) else ""
             if not nome_f_dir:
-                nome_f_dir = fornecedor_padrao.strip()
+                nome_f_dir = body.fornecedor_padrao.strip()
             if pr_dir is not None and nome_f_dir:
                 pares_forn_preco.append((nome_f_dir, pr_dir))
 
@@ -1175,7 +1190,7 @@ async def importar_cotacoes_planilha(
             write(
                 """INSERT INTO cotacao_itens(cotacao_id, material_id, fornecedor_id, quantidade, unidade, preco_unitario, prazo_entrega, observacoes)
                    VALUES(?,?,?,?,?,?,?,?)""",
-                (cot_id, mat_id, fid, qtd_val, unid_val, preco_u, "", f"Importado: {arquivo.filename or 'planilha'}"),
+                (cot_id, mat_id, fid, qtd_val, unid_val, preco_u, "", f"Importado: {body.filename or 'planilha'}"),
             )
             _registrar_vinculo_cotacao(mat_id, fid, data_cot)
             itens_criados += 1
@@ -1195,3 +1210,8 @@ async def importar_cotacoes_planilha(
         "materiais_criados": materiais_criados,
         "linhas_ignoradas": linhas_ignoradas,
     }
+
+
+# Serve o frontend estático direto na porta 8000 (ex: http://127.0.0.1:8000/index.html)
+if (BASE_DIR / "index.html").exists():
+    app.mount("/", StaticFiles(directory=str(BASE_DIR), html=True), name="static")
