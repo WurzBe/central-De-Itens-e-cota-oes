@@ -277,7 +277,17 @@ def _parse_preco(val) -> Optional[float]:
         else:
             s = s.replace(",", "")
     elif "," in s:
-        s = s.replace(",", ".")
+        partes = s.split(",")
+        if len(partes) > 2:
+            s = "".join(partes[:-1]) + "." + partes[-1]
+        else:
+            s = s.replace(",", ".")
+    elif "." in s:
+        partes = s.split(".")
+        if len(partes) > 2:
+            s = "".join(partes[:-1]) + "." + partes[-1]
+        elif len(partes[1]) == 3 and float(partes[0]) >= 1:
+            s = partes[0] + partes[1]
     try:
         num = float(s)
         return num if num > 0 else None
@@ -479,8 +489,8 @@ def _extrair_data_texto(texto: str) -> str:
 def _extrair_fornecedor_texto(texto: str) -> str:
     if not texto:
         return ""
-    for linha in texto.splitlines()[:18]:
-        ls = linha.strip()
+    for linha in texto.splitlines()[:25]:
+        ls = re.sub(r"\s+", " ", linha).strip()
         if not ls or len(ls) < 4:
             continue
         if re.search(r"\b(OR[ÇC]AMENTO|COTA[ÇC][ÃA]O|PROPOSTA|ITEM|DESCRI[ÇC][ÃA]O|QTD|QUANTIDADE|PRE[ÇC]O|VALOR|TOTAL|DATA|CNPJ|ENDERE[ÇC]O|TELEFONE|FONE|E-?MAIL)\b", ls, re.IGNORECASE):
@@ -490,20 +500,76 @@ def _extrair_fornecedor_texto(texto: str) -> str:
     return ""
 
 
+def _linha_parece_lixo_binario(texto: str) -> bool:
+    limpo = (texto or "").strip()
+    if not limpo:
+        return True
+    invalidos = sum(
+        1 for ch in limpo
+        if (ord(ch) < 32 and ch not in "\t\n\r")
+        or ch in "\x7f\ufffd"
+        or (128 <= ord(ch) <= 159)
+    )
+    if invalidos > 0 and (invalidos / len(limpo)) > 0.08:
+        return True
+    validos = sum(
+        1 for ch in limpo
+        if ch.isalnum()
+        or ch in " .,;:!?/-_()[]{}%$€°ºª\"'&+@#=*+~^<>áàâãéêíóôõúüçÁÀÂÃÉÊÍÓÔÕÚÜÇ"
+    )
+    if len(limpo) >= 6 and (validos / len(limpo)) < 0.72:
+        return True
+    return False
+
+
+def _tentar_ocr_pdf(conteudo_bytes: bytes) -> str:
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+        import pytesseract  # type: ignore
+
+        pdf = pdfium.PdfDocument(conteudo_bytes)
+        partes = []
+        for i in range(len(pdf)):
+            pagina = pdf[i]
+            bitmap = pagina.render(scale=2.0)
+            pil_img = bitmap.to_pil()
+            txt = pytesseract.image_to_string(pil_img, lang="por") or ""
+            linhas = [
+                re.sub(r"\s+", " ", ln).strip()
+                for ln in txt.splitlines()
+                if re.sub(r"\s+", " ", ln).strip() and not _linha_parece_lixo_binario(ln)
+            ]
+            if linhas:
+                partes.append("\n".join(linhas))
+        return "\n".join(partes).strip()
+    except Exception:
+        return ""
+
+
 def _extrair_texto_pdf(conteudo_bytes: bytes) -> str:
+    paginas_limpas = []
     if PdfReader is not None:
         try:
             reader = PdfReader(io.BytesIO(conteudo_bytes))
-            partes = []
             for pg in reader.pages:
-                txt = pg.extract_text() or ""
-                if txt.strip():
-                    partes.append(txt)
-            joined = "\n".join(partes).strip()
-            if joined:
-                return joined
+                bruto = pg.extract_text() or ""
+                linhas_validas = []
+                for ln in bruto.splitlines():
+                    ln_norm = re.sub(r"\s+", " ", ln).strip()
+                    if not ln_norm or _linha_parece_lixo_binario(ln_norm):
+                        continue
+                    linhas_validas.append(ln_norm)
+                texto_pag = "\n".join(linhas_validas).strip()
+                if len(re.sub(r"[^A-Za-zÀ-ÿ0-9]", "", texto_pag)) >= 25:
+                    paginas_limpas.append(texto_pag)
+            if paginas_limpas:
+                return "\n".join(paginas_limpas).strip()
         except Exception:
             pass
+
+    texto_ocr = _tentar_ocr_pdf(conteudo_bytes)
+    if texto_ocr:
+        return texto_ocr
 
     textos = []
     for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", conteudo_bytes, re.DOTALL):
@@ -518,8 +584,8 @@ def _extrair_texto_pdf(conteudo_bytes: bytes) -> str:
         alvo = dec if dec is not None else raw_s
         for tm in re.finditer(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", alvo):
             try:
-                s = tm.group(1).decode("latin-1", errors="ignore").strip()
-                if len(s) >= 2 and re.search(r"[A-Za-z0-9]", s):
+                s = re.sub(r"\s+", " ", tm.group(1).decode("latin-1", errors="ignore")).strip()
+                if len(s) >= 2 and re.search(r"[A-Za-z0-9]", s) and not _linha_parece_lixo_binario(s):
                     textos.append(s)
             except Exception:
                 pass
@@ -527,26 +593,56 @@ def _extrair_texto_pdf(conteudo_bytes: bytes) -> str:
         return "\n".join(textos)
 
     limpo = re.sub(rb"[^\x20-\x7E\r\n]+", b" ", conteudo_bytes).decode("latin-1", errors="ignore")
-    linhas = [ln.strip() for ln in limpo.splitlines() if len(ln.strip()) >= 4 and re.search(r"[A-Za-z]{2,}", ln)]
+    linhas = [
+        ln.strip() for ln in limpo.splitlines()
+        if len(ln.strip()) >= 4 and re.search(r"[A-Za-z]{2,}", ln) and not _linha_parece_lixo_binario(ln)
+    ]
     return "\n".join(linhas)
 
 
 def _parse_itens_de_texto_cotacao(texto: str):
     itens_extraidos = []
     num_re = re.compile(r"(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{2})|\d+(?:[.,]\d{2}))")
+    bloco_desc: List[str] = []
+    especificacao_base = ""
+
+    secoes_ignorar = (
+        "condicoes gerais de fornecimento",
+        "condicoes gerais de venda",
+        "multas por cancelamento",
+        "politica de cobranca",
+        "dados bancarios",
+        "propriedade intelectual",
+        "termo de garantia",
+        "classificacao fiscal",
+        "substituicao tributaria",
+    )
 
     for linha in texto.splitlines():
         ln = re.sub(r"\s+", " ", linha).strip()
-        if len(ln) < 8:
+        if not ln or _linha_parece_lixo_binario(ln):
             continue
         low = _norm_sem_acento(ln)
+
+        if any(sec in low for sec in secoes_ignorar):
+            bloco_desc = []
+            continue
+
+        if low.startswith("especificacao:"):
+            especificacao_base = re.sub(r"^especifica[çc][aã]o\s*:\s*", "", ln, flags=re.IGNORECASE).strip()
+            continue
+
         if any(k in low for k in ("subtotal", "valor total", "total geral", "total da cotacao", "condicao de pagamento", "prazo de entrega", "validade da proposta")):
             continue
-        if re.fullmatch(r"(item|cod|codigo|descricao|qtd|quantidade|unid|unidade|preco|valor|total|\s)+", low):
+        if re.fullmatch(r"(item|tag|cod|codigo|descricao|qtd|qtde|quantidade|unid|unidade|preco|valor|total|prazo|\s)+", low):
             continue
 
         matches = list(num_re.finditer(ln))
-        if len(matches) < 1:
+        if not matches:
+            if len(ln) >= 2 and not re.fullmatch(r"R\$\s*", ln, re.IGNORECASE):
+                bloco_desc.append(ln)
+                if len(bloco_desc) > 10:
+                    bloco_desc.pop(0)
             continue
 
         valores = []
@@ -584,21 +680,38 @@ def _parse_itens_de_texto_cotacao(texto: str):
             preco_unit = valores[-1][0]
             corte_idx = valores[-1][1]
 
+        prazo_match = re.search(
+            r"((?:ATÉ|ATE)\s+\d+\s+DIAS(?:\s*\([^)]+\))?|\d+\s+DIAS(?:\s+ÚTEIS)?|IMEDIATO)",
+            ln,
+            re.IGNORECASE,
+        )
+        prazo_val = prazo_match.group(1).strip() if prazo_match else ""
+
         prefixo = ln[:corte_idx].strip(" -–|;:\t")
         m_cod = re.match(r"^(?:item\s*)?(\d{1,6})[\s.\-–:]+(.+)$", prefixo, re.IGNORECASE)
         if m_cod:
             cod_limpo = _limpar_codigo_numerico(m_cod.group(1))
-            desc_limpa = m_cod.group(2).strip()
+            desc_inline = m_cod.group(2).strip()
         else:
             cod_limpo = ""
-            desc_limpa = prefixo
+            desc_inline = prefixo
 
-        desc_limpa = re.sub(
+        desc_inline = re.sub(
             r"\s+\b\d+(?:[.,]\d+)?\s*(?:un|und|unid|pc|pç|pça|m|mt|mts|metro|metros|kg|cx|cj|barra|br|jg|vb|l|lt)\b.*$",
             "",
-            desc_limpa,
+            desc_inline,
             flags=re.IGNORECASE,
         ).strip(" -–|;:")
+
+        partes_desc = [p for p in bloco_desc if not re.fullmatch(r"\d{1,3}", p)]
+        if desc_inline and not re.fullmatch(r"\d+(?:[.,]\d+)?", desc_inline):
+            partes_desc.append(desc_inline)
+
+        desc_limpa = " — ".join(partes_desc).strip()
+        if not desc_limpa and especificacao_base:
+            desc_limpa = especificacao_base
+
+        bloco_desc = []
 
         if not desc_limpa or len(desc_limpa) < 3 or not re.search(r"[A-Za-zÀ-ÿ]", desc_limpa):
             continue
@@ -609,6 +722,7 @@ def _parse_itens_de_texto_cotacao(texto: str):
             "quantidade": qtd_val,
             "unidade": unid_val,
             "preco_unitario": preco_unit,
+            "prazo_entrega": prazo_val,
         })
 
     return itens_extraidos
@@ -1829,13 +1943,14 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                     "unidade": it["unidade"],
                     "fornecedor": forn_detectado,
                     "preco_unitario": it["preco_unitario"],
+                    "prazo_entrega": it.get("prazo_entrega", ""),
                     "frete": frete_detectado,
                 })
 
             if not registros_cot:
                 raise HTTPException(
                     status_code=400,
-                    detail="Não foi possível identificar linhas de itens e preços no PDF. Verifique se o PDF possui texto selecionável ou use importação manual.",
+                    detail="Não foi possível identificar linhas de itens e preços no PDF (pode ser escaneado/imagem sem OCR instalado ou sem texto selecionável). Use importação manual ou planilha.",
                 )
 
         elif nome_arq.endswith(".txt"):
@@ -1857,6 +1972,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                     "unidade": it["unidade"],
                     "fornecedor": forn_detectado,
                     "preco_unitario": it["preco_unitario"],
+                    "prazo_entrega": it.get("prazo_entrega", ""),
                     "frete": frete_detectado,
                 })
 
@@ -1895,6 +2011,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                     "unidade": str(obj.get("unidade") or obj.get("unid") or "un").strip() or "un",
                     "fornecedor": forn_item,
                     "preco_unitario": preco_u,
+                    "prazo_entrega": str(obj.get("prazo_entrega") or obj.get("prazo") or "").strip(),
                     "frete": f_item,
                 })
 
@@ -1960,6 +2077,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
             col_unid = _achar_col({"unid", "unidade", "und", "unidade de medida"})
             col_forn = _achar_col({"fornecedor", "empresa", "proponente", "razao social"})
             col_preco = _achar_col({"preco", "preco unit", "preco unitario", "valor", "valor unit", "valor unitario", "vl unit", "unit"})
+            col_prazo = _achar_col({"prazo", "prazo entrega", "prazo de entrega", "entrega"})
             col_frete = _achar_col({"frete", "modalidade frete", "tipo frete", "incoterm"})
 
             if not col_desc and not col_cod:
@@ -1967,7 +2085,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
 
             cols_preco_forn = []
             for c in df.columns:
-                if c in {col_cod, col_desc, col_dn, col_de, col_qtd, col_unid, col_forn, col_preco, col_frete}:
+                if c in {col_cod, col_desc, col_dn, col_de, col_qtd, col_unid, col_forn, col_preco, col_prazo, col_frete}:
                     continue
                 base_nome = re.sub(r"_\d+$", "", c).strip()
                 bn = _norm_sem_acento(base_nome)
@@ -1989,6 +2107,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                 dn_col_v = str(r[col_dn]).strip() if (col_dn and pd.notna(r[col_dn])) else ""
                 de_col_v = str(r[col_de]).strip() if (col_de and pd.notna(r[col_de])) else ""
                 unid_val = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid]) and str(r[col_unid]).strip()) else "un"
+                prazo_row = str(r[col_prazo]).strip() if (col_prazo and pd.notna(r[col_prazo])) else ""
                 frete_row = _extrair_frete_texto(str(r[col_frete])) if (col_frete and pd.notna(r[col_frete])) else frete_detectado
 
                 qtd_val = 1.0
@@ -2010,6 +2129,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                                 "unidade": unid_val,
                                 "fornecedor": nome_forn,
                                 "preco_unitario": pr,
+                                "prazo_entrega": prazo_row,
                                 "frete": frete_row,
                             })
                 else:
@@ -2027,6 +2147,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                             "unidade": unid_val,
                             "fornecedor": nome_f_dir,
                             "preco_unitario": pr_dir,
+                            "prazo_entrega": prazo_row,
                             "frete": frete_row,
                         })
 
@@ -2090,7 +2211,10 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
             write(
                 """INSERT INTO cotacao_itens(cotacao_id, material_id, fornecedor_id, quantidade, unidade, preco_unitario, prazo_entrega, observacoes)
                    VALUES(?,?,?,?,?,?,?,?)""",
-                (cot_id, mat_id, fid, reg["quantidade"], reg["unidade"], reg["preco_unitario"], "", obs_linha),
+                (
+                    cot_id, mat_id, fid, reg["quantidade"], reg["unidade"],
+                    reg["preco_unitario"], reg.get("prazo_entrega", ""), obs_linha,
+                ),
             )
             _registrar_vinculo_cotacao(mat_id, fid, data_cot)
             itens_criados += 1
