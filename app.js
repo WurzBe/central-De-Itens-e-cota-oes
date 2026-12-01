@@ -32,16 +32,31 @@ const anxState = {
   anexos: [],
 };
 
+const matExplorerState = {
+  grupos: [],
+  filtroBusca: "",
+  materialSelecionado: null,
+  escopoAtivo: "itens",
+};
+
 const fmtBRL = (val) => {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "Sem cotação";
   return Number(val).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+};
+
+const formatarBadgeAplicacao = (aplic) => {
+  if (!aplic) return "";
+  if (aplic === "Esgoto") return "🟤 Esgoto";
+  if (aplic === "Água potável") return "💧 Água potável";
+  if (aplic === "Drenagem") return "🌧️ Drenagem";
+  return `🔧 ${aplic}`;
 };
 
 function lerArquivoComoBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Não foi possível ler o arquivo no navegador (feche o Excel se estiver aberto)."));
+    reader.onerror = () => reject(new Error("Não foi possível ler o arquivo no navegador (feche o arquivo se estiver aberto)."));
     reader.readAsDataURL(file);
   });
 }
@@ -79,7 +94,434 @@ function setFeedback(elId, type, htmlContent) {
   el.innerHTML = htmlContent;
 }
 
+function garantirEstilosExploradorMateriais() {
+  if (document.getElementById("estilo-explorador-materiais")) return;
+  const style = document.createElement("style");
+  style.id = "estilo-explorador-materiais";
+  style.textContent = `
+    .sep-mode-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    .sep-mode-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.4rem 0.75rem;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      color: #1e293b;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .sep-mode-chip.active {
+      background: #0f172a;
+      color: #fff;
+      border-color: #0f172a;
+    }
+    .square-trigger-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      border: 1.5px solid #2563eb;
+      background: #eff6ff;
+      color: #1d4ed8;
+      font-size: 0.9rem;
+      font-weight: 700;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: all 0.15s ease;
+    }
+    .square-trigger-btn:hover {
+      background: #2563eb;
+      color: #fff;
+    }
+    .mat-card-row {
+      display: flex;
+      align-items: center;
+      gap: 0.55rem;
+    }
+    .mat-card-row > .mat-card {
+      flex: 1;
+    }
+    .mat-explorer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.55);
+      z-index: 9999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+    .mat-explorer-backdrop.hidden {
+      display: none;
+    }
+    .mat-explorer-modal {
+      width: 100%;
+      max-width: 920px;
+      max-height: 86vh;
+      background: #f8fafc;
+      border-radius: 14px;
+      box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border: 1px solid #e2e8f0;
+    }
+    .mat-explorer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 1rem 1.25rem;
+      background: #fff;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .mat-explorer-body {
+      padding: 1.25rem;
+      overflow-y: auto;
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      gap: 1rem;
+    }
+    @media (max-width: 780px) {
+      .mat-explorer-body {
+        grid-template-columns: 1fr;
+      }
+    }
+    .mat-pill-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+      gap: 0.65rem;
+    }
+    .mat-choice-card {
+      background: #fff;
+      border: 1.5px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 0.8rem;
+      text-align: left;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .mat-choice-card:hover {
+      border-color: #3b82f6;
+      transform: translateY(-1px);
+    }
+    .mat-choice-card.active {
+      border-color: #2563eb;
+      background: #eff6ff;
+    }
+    .mat-choice-title {
+      font-weight: 700;
+      color: #0f172a;
+      font-size: 0.92rem;
+      margin-bottom: 0.25rem;
+    }
+    .mat-choice-sub {
+      font-size: 0.78rem;
+      color: #475569;
+    }
+    .forn-result-card {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 0.85rem 1rem;
+      margin-bottom: 0.65rem;
+    }
+    .forn-result-name {
+      font-weight: 700;
+      color: #0f172a;
+      font-size: 0.96rem;
+    }
+    .forn-result-meta {
+      margin-top: 0.35rem;
+      font-size: 0.85rem;
+      color: #334155;
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+function garantirModalExploradorMateriais() {
+  if (document.getElementById("mat-explorer-backdrop")) return;
+  const el = document.createElement("div");
+  el.id = "mat-explorer-backdrop";
+  el.className = "mat-explorer-backdrop hidden";
+  el.innerHTML = `
+    <div class="mat-explorer-modal" onclick="event.stopPropagation()">
+      <div class="mat-explorer-header">
+        <div>
+          <h3 style="margin:0;">🧱 Materiais & Empresas que Fornecem</h3>
+          <p class="muted-text" style="margin:0.15rem 0 0;">Clique em um material para ver nome, número e e-mail das empresas.</p>
+        </div>
+        <button type="button" class="btn-secondary" onclick="fecharExploradorMateriais()">✖ Fechar</button>
+      </div>
+      <div style="padding: 0.85rem 1.25rem 0; background: #fff;">
+        <input type="text" id="busca-modal-materiais" placeholder="🔍 Filtrar material (ex: PEAD, Ferro fundido dúctil, Inox, PVC)..." style="width:100%;" oninput="filtrarModalMateriais(this.value)" />
+      </div>
+      <div class="mat-explorer-body">
+        <div>
+          <h4 style="margin:0 0 0.65rem;">Todos os Materiais</h4>
+          <div id="grid-modal-materiais" class="mat-pill-grid"></div>
+        </div>
+        <div id="painel-fornecedores-do-material" class="card" style="margin:0;">
+          <p class="muted-text">Selecione um material à esquerda para ver as empresas fornecedoras.</p>
+        </div>
+      </div>
+    </div>
+  `;
+  el.addEventListener("click", fecharExploradorMateriais);
+  document.body.appendChild(el);
+}
+
+async function abrirExploradorMateriais(materialInicial = "") {
+  garantirEstilosExploradorMateriais();
+  garantirModalExploradorMateriais();
+
+  const backdrop = document.getElementById("mat-explorer-backdrop");
+  backdrop.classList.remove("hidden");
+
+  const data = await fetch(`${API_URL}/materiais/por-material-fabricacao`).then((r) => r.json());
+  matExplorerState.grupos = data.grupos || [];
+  matExplorerState.filtroBusca = materialInicial || "";
+
+  const inpBusca = document.getElementById("busca-modal-materiais");
+  if (inpBusca) inpBusca.value = matExplorerState.filtroBusca;
+
+  renderGridModalMateriais();
+
+  const alvo = materialInicial
+    ? matExplorerState.grupos.find((g) => g.material_fabricacao.toLowerCase() === materialInicial.toLowerCase())
+    : matExplorerState.grupos[0];
+
+  if (alvo) {
+    selecionarMaterialNoExplorador(alvo.material_fabricacao);
+  }
+}
+
+function fecharExploradorMateriais() {
+  const backdrop = document.getElementById("mat-explorer-backdrop");
+  if (backdrop) backdrop.classList.add("hidden");
+}
+
+function filtrarModalMateriais(texto) {
+  matExplorerState.filtroBusca = texto || "";
+  renderGridModalMateriais();
+}
+
+function renderGridModalMateriais() {
+  const grid = document.getElementById("grid-modal-materiais");
+  if (!grid) return;
+
+  const q = matExplorerState.filtroBusca.trim().toLowerCase();
+  const filtrados = matExplorerState.grupos.filter((g) => {
+    if (!q) return true;
+    return (
+      g.material_fabricacao.toLowerCase().includes(q) ||
+      g.fornecedores.some((f) => f.nome.toLowerCase().includes(q))
+    );
+  });
+
+  if (!filtrados.length) {
+    grid.innerHTML = `<p class="muted-text">Nenhum material encontrado.</p>`;
+    return;
+  }
+
+  grid.innerHTML = filtrados.map((g) => {
+    const active = matExplorerState.materialSelecionado === g.material_fabricacao ? "active" : "";
+    const escNome = g.material_fabricacao.replace(/'/g, "\\'");
+    return `
+      <button type="button" class="mat-choice-card ${active}" onclick="selecionarMaterialNoExplorador('${escNome}')">
+        <div class="mat-choice-title">🧱 ${g.material_fabricacao}</div>
+        <div class="mat-choice-sub">${g.qtd_itens} item(ns) • ${g.qtd_fornecedores} empresa(s)</div>
+      </button>
+    `;
+  }).join("");
+}
+
+function selecionarMaterialNoExplorador(nomeMaterial) {
+  matExplorerState.materialSelecionado = nomeMaterial;
+  renderGridModalMateriais();
+
+  const painel = document.getElementById("painel-fornecedores-do-material");
+  if (!painel) return;
+
+  const grupo = matExplorerState.grupos.find((g) => g.material_fabricacao === nomeMaterial);
+  if (!grupo) return;
+
+  const fornsHtml = grupo.fornecedores.length
+    ? grupo.fornecedores.map((f) => {
+        const telTexto = f.telefone || "Número não informado";
+        const mailLink = f.email ? `<a href="mailto:${f.email}">${f.email}</a>` : "E-mail não informado";
+        return `
+          <div class="forn-result-card">
+            <div class="forn-result-name">🏢 ${f.nome}${f.nome_fantasia ? ` <span class="muted-text">(${f.nome_fantasia})</span>` : ""}</div>
+            <div class="forn-result-meta">
+              <div>📞 <strong>Número:</strong> ${telTexto}</div>
+              <div>✉️ <strong>E-mail:</strong> ${mailLink}</div>
+              ${f.contato ? `<div>👤 <strong>Contato:</strong> ${f.contato}</div>` : ""}
+              <div class="muted-text">Vínculo: ${f.origem}${f.fabricante ? ` • Fabricante: ${f.fabricante}` : ""}</div>
+            </div>
+          </div>
+        `;
+      }).join("")
+    : `<p class="muted-text">Nenhuma empresa vinculada a este material até o momento. Vincule em <strong>Cadastros → Vínculos</strong> ou importe cotações.</p>`;
+
+  painel.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.75rem;">
+      <div>
+        <h4 style="margin:0;">🏢 Empresas que fornecem: ${grupo.material_fabricacao}</h4>
+        <span class="muted-text">${grupo.qtd_fornecedores} empresa(s) • ${grupo.qtd_itens} item(ns) no catálogo</span>
+      </div>
+    </div>
+    <div>${fornsHtml}</div>
+  `;
+}
+
+function garantirVisaoItensEMateriais() {
+  garantirEstilosExploradorMateriais();
+  garantirModalExploradorMateriais();
+
+  const listaCards = document.getElementById("lista-cards");
+  if (!listaCards || document.getElementById("barra-separada-itens-materiais")) return;
+
+  const bar = document.createElement("div");
+  bar.id = "barra-separada-itens-materiais";
+  bar.className = "sep-mode-bar";
+  bar.innerHTML = `
+    <button type="button" id="btn-escopo-itens" class="sep-mode-chip active" onclick="alternarEscopoCatalogo('itens')">
+      📦 Itens
+    </button>
+    <button type="button" id="btn-escopo-materiais" class="sep-mode-chip" onclick="alternarEscopoCatalogo('materiais_itens')">
+      🧱 Materiais dos itens
+    </button>
+    <button type="button" class="square-trigger-btn" title="Abrir todos os materiais e empresas" onclick="abrirExploradorMateriais('')">
+      ◻
+    </button>
+  `;
+  listaCards.parentNode.insertBefore(bar, listaCards);
+}
+
+async function alternarEscopoCatalogo(escopo) {
+  matExplorerState.escopoAtivo = escopo;
+  document.getElementById("btn-escopo-itens")?.classList.toggle("active", escopo === "itens");
+  document.getElementById("btn-escopo-materiais")?.classList.toggle("active", escopo === "materiais_itens");
+
+  const listaCards = document.getElementById("lista-cards");
+  if (!listaCards) return;
+
+  if (escopo === "itens") {
+    await carregarMateriais();
+    return;
+  }
+
+  const data = await fetch(`${API_URL}/materiais/por-material-fabricacao`).then((r) => r.json());
+  const grupos = data.grupos || [];
+  if (!grupos.length) {
+    listaCards.innerHTML = `<div class="empty-state">Nenhum material encontrado.</div>`;
+    return;
+  }
+
+  listaCards.innerHTML = grupos.map((g) => {
+    const escNome = g.material_fabricacao.replace(/'/g, "\\'");
+    return `
+      <div class="mat-card-row">
+        <div class="mat-card" onclick="abrirExploradorMateriais('${escNome}')">
+          <div class="mat-card-top">
+            <span>🧱 ${g.material_fabricacao}</span>
+            <span class="price-tag">${g.qtd_fornecedores} empresa(s)</span>
+          </div>
+          <div class="mat-card-meta">${g.qtd_itens} item(ns) cadastrados • Clique para ver fornecedores</div>
+        </div>
+        <button type="button" class="square-trigger-btn" title="Ver empresas de ${g.material_fabricacao}" onclick="event.stopPropagation(); abrirExploradorMateriais('${escNome}')">
+          ◻
+        </button>
+      </div>
+    `;
+  }).join("");
+}
+
+function garantirFiltroAplicacaoCatalogo(aplicacoes = []) {
+  const selMat = document.getElementById("filtro-material");
+  if (!selMat) return;
+  let selAplic = document.getElementById("filtro-aplicacao");
+  if (!selAplic) {
+    selAplic = document.createElement("select");
+    selAplic.id = "filtro-aplicacao";
+    selAplic.addEventListener("change", () => {
+      state.page = 1;
+      carregarMateriais();
+    });
+    selMat.insertAdjacentElement("afterend", selAplic);
+  }
+  const baseOpts = ["Água potável", "Esgoto", "Drenagem", ...aplicacoes];
+  const unicas = [...new Set(baseOpts.filter(Boolean))];
+  const atual = selAplic.value;
+  selAplic.innerHTML =
+    `<option value="">Água / Esgoto (Todas)</option>` +
+    unicas.map((a) => `<option value="${a}" ${a === atual ? "selected" : ""}>${a}</option>`).join("");
+}
+
+function garantirControlesFreteEFormatos() {
+  const inpCot = document.getElementById("arq-cotacao");
+  if (inpCot) {
+    inpCot.setAttribute("accept", ".pdf,.xlsx,.xlsb,.xls,.csv,.txt,.json");
+  }
+  const inpBase = document.getElementById("arq-base-itens");
+  if (inpBase) {
+    inpBase.setAttribute("accept", ".xlsx,.xlsb,.xls,.csv,.txt,.json");
+  }
+
+  const formImpCot = document.getElementById("form-import-cotacao");
+  if (formImpCot && !document.getElementById("frete-import-cotacao")) {
+    const labelFrete = document.createElement("label");
+    labelFrete.innerHTML = `Frete (CIF / FOB / automático)
+      <select id="frete-import-cotacao">
+        <option value="">Detectar automaticamente / Sem frete</option>
+        <option value="CIF">CIF</option>
+        <option value="FOB">FOB</option>
+        <option value="EXW">EXW</option>
+        <option value="DDP">DDP</option>
+        <option value="FCA">FCA</option>
+      </select>`;
+    const btnSubmit = document.getElementById("btn-submit-import-cotacao");
+    if (btnSubmit) {
+      formImpCot.insertBefore(labelFrete, btnSubmit);
+    } else {
+      formImpCot.appendChild(labelFrete);
+    }
+  }
+
+  const inpDataMan = document.getElementById("cot-man-data");
+  if (inpDataMan && !document.getElementById("cot-man-frete") && inpDataMan.closest("label")) {
+    const labelFreteMan = document.createElement("label");
+    labelFreteMan.innerHTML = `Frete
+      <select id="cot-man-frete">
+        <option value="">Não informado</option>
+        <option value="CIF">CIF</option>
+        <option value="FOB">FOB</option>
+        <option value="EXW">EXW</option>
+        <option value="DDP">DDP</option>
+        <option value="FCA">FCA</option>
+      </select>`;
+    inpDataMan.closest("label").insertAdjacentElement("afterend", labelFreteMan);
+  }
+}
+
 async function carregarResumoEFiltros() {
+  garantirControlesFreteEFormatos();
   const [resResumo, resFiltros] = await Promise.all([
     fetch(`${API_URL}/resumo`).then((r) => r.json()),
     fetch(`${API_URL}/filtros`).then((r) => r.json()),
@@ -97,18 +539,21 @@ async function carregarResumoEFiltros() {
   const selMat = document.getElementById("filtro-material");
   selMat.innerHTML = `<option value="">Todos os materiais</option>` +
     resFiltros.materiais_fabricacao.map((m) => `<option value="${m}">${m}</option>`).join("");
+
+  garantirFiltroAplicacaoCatalogo(resFiltros.aplicacoes || []);
 }
 
 async function carregarMateriais() {
   const buscaInput = document.getElementById("filtro-busca");
   if (buscaInput) {
-    buscaInput.placeholder = "🔍 Buscar por código (dígitos), descrição, DN, DE, fabricante...";
+    buscaInput.placeholder = "🔍 Buscar por código (dígitos), descrição, DN, DE, água/esgoto...";
   }
 
   const params = new URLSearchParams({
     q: document.getElementById("filtro-busca").value,
     categoria: document.getElementById("filtro-categoria").value,
     material_fab: document.getElementById("filtro-material").value,
+    aplicacao: document.getElementById("filtro-aplicacao")?.value || "",
     status: document.getElementById("filtro-status").value,
     ordem: document.getElementById("filtro-ordem").value,
     page: state.page,
@@ -145,12 +590,15 @@ function renderLista() {
 
   containerCards.innerHTML = state.items.map((m) => {
     const selected = m.id === state.selectedId ? "selected" : "";
+    const badgeAplic = formatarBadgeAplicacao(m.aplicacao);
     const specs = [
       m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "",
       m.material_fabricacao || "",
+      badgeAplic,
       m.dn ? `DN ${m.dn}` : "",
       m.de ? `DE ${m.de}` : "",
       m.pn || "",
+      m.frete ? `🚚 ${m.frete}` : "",
     ].filter(Boolean).join(" • ");
 
     return `
@@ -167,13 +615,38 @@ function renderLista() {
     `;
   }).join("");
 
+  garantirVisaoItensEMateriais();
+  if (matExplorerState.escopoAtivo === "itens") {
+    const cards = Array.from(containerCards.querySelectorAll(".mat-card"));
+    cards.forEach((cardEl, idx) => {
+      const item = state.items[idx];
+      if (!item) return;
+      const wrapper = document.createElement("div");
+      wrapper.className = "mat-card-row";
+      cardEl.parentNode.insertBefore(wrapper, cardEl);
+      wrapper.appendChild(cardEl);
+
+      const sqBtn = document.createElement("button");
+      sqBtn.type = "button";
+      sqBtn.className = "square-trigger-btn";
+      sqBtn.title = `Ver materiais e empresas (${item.material_fabricacao || "Todos"})`;
+      sqBtn.textContent = "◻";
+      sqBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        abrirExploradorMateriais(item.material_fabricacao || "");
+      });
+      wrapper.appendChild(sqBtn);
+    });
+  }
+
   tbody.innerHTML = state.items.map((m) => {
     const selected = m.id === state.selectedId ? "selected" : "";
     const dim = [m.dn ? `DN ${m.dn}` : "", m.de ? `DE ${m.de}` : ""].filter(Boolean).join(" / ");
+    const aplicTxt = formatarBadgeAplicacao(m.aplicacao);
     return `
       <tr class="${selected}" onclick="selecionarMaterial(${m.id})">
         <td>${m.codigo || "—"}</td>
-        <td>${m.descricao}${dim ? ` <small class="muted-text">(${dim})</small>` : ""}</td>
+        <td>${m.descricao}${dim ? ` <small class="muted-text">(${dim})</small>` : ""}${aplicTxt ? ` <small class="muted-text">[${aplicTxt}]</small>` : ""}</td>
         <td>${m.material_fabricacao || "—"}</td>
         <td>${fmtBRL(m.menor_preco)}</td>
         <td>${m.melhor_fornecedor || "—"}</td>
@@ -202,30 +675,39 @@ function renderDetalhe() {
 
   const { material: m, precos, fornecedores, documentos } = state.detailData;
   const itemLista = state.items.find((i) => i.id === m.id) || {};
+  const freteAtual = m.frete || itemLista.frete || "Não informado";
+  const badgeAplic = formatarBadgeAplicacao(m.aplicacao);
 
   const pills = [
     m.categoria ? `📁 ${m.categoria}` : "",
     m.material_fabricacao ? `🧱 ${m.material_fabricacao}` : "",
+    badgeAplic,
     m.dn ? `📏 DN ${m.dn}` : "",
     m.de ? `⭕ DE ${m.de}` : "",
     m.pn ? `⚙️ ${m.pn}` : "",
     m.tipo_conexao ? `🔗 ${m.tipo_conexao}` : "",
+    freteAtual !== "Não informado" ? `🚚 Frete: ${freteAtual}` : "",
   ].filter(Boolean).map((p) => `<span class="pill">${p}</span>`).join("");
 
   let tabHtml = "";
   if (state.activeTab === "precos") {
     tabHtml = precos.length
       ? `<table>
-          <thead><tr><th>Data</th><th>Processo</th><th>Fornecedor</th><th>Qtd</th><th>Preço Unit.</th></tr></thead>
+          <thead><tr><th>Data</th><th>Processo</th><th>Fornecedor</th><th>Qtd</th><th>Unit.</th><th>Total</th><th>Frete</th></tr></thead>
           <tbody>
-            ${precos.map((p) => `
+            ${precos.map((p) => {
+              const totLinha = p.subtotal || (Number(p.qtd || 1) * Number(p.preco_unitario || 0));
+              return `
               <tr>
                 <td>${p.data || "—"}</td>
                 <td>${p.processo || "—"}</td>
                 <td>${p.fornecedor}</td>
                 <td>${p.qtd} ${p.unid}</td>
-                <td><strong>${fmtBRL(p.preco_unitario)}</strong></td>
-              </tr>`).join("")}
+                <td>${fmtBRL(p.preco_unitario)}</td>
+                <td><strong>${fmtBRL(totLinha)}</strong></td>
+                <td>${p.frete || "—"}</td>
+              </tr>`;
+            }).join("")}
           </tbody>
         </table>`
       : `<p class="muted-text">Sem cotações registradas para este item.</p>`;
@@ -269,6 +751,7 @@ function renderDetalhe() {
     <div class="detail-kpis">
       <div class="mini-kpi"><span>Menor Preço Cotado</span><strong>${fmtBRL(itemLista.menor_preco)}</strong></div>
       <div class="mini-kpi"><span>Melhor Fornecedor</span><strong>${itemLista.melhor_fornecedor || "—"}</strong></div>
+      <div class="mini-kpi"><span>Frete</span><strong>${freteAtual}</strong></div>
     </div>
 
     <div class="tabs">
@@ -296,7 +779,6 @@ async function alterarStatus(id, novoStatus) {
   await carregarMateriais();
 }
 
-/* Módulo Materiais & Fornecedores */
 function preencherSelect(selectId, opcoes, formatFn = (x) => x || "—") {
   const el = document.getElementById(selectId);
   if (!el) return;
@@ -375,6 +857,7 @@ async function carregarGestaoMateriais() {
     const meta = [
       m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "",
       m.material_fabricacao,
+      formatarBadgeAplicacao(m.aplicacao),
       m.dn ? `DN ${m.dn}` : "",
       m.de ? `DE ${m.de}` : "",
       m.categoria,
@@ -553,8 +1036,8 @@ async function carregarVinculos() {
   `).join("");
 }
 
-/* Módulo Cotações & Preços */
 async function carregarModuloCotacoes() {
+  garantirControlesFreteEFormatos();
   const meta = await fetch(`${API_URL}/meta-cadastros`).then((r) => r.json());
   cotState.materiaisResumo = meta.materiais_resumo || [];
   cotState.fornecedoresResumo = meta.fornecedores_resumo || [];
@@ -574,9 +1057,6 @@ async function carregarModuloCotacoes() {
   const hoje = new Date().toISOString().slice(0, 10);
   if (!document.getElementById("cot-man-data").value) {
     document.getElementById("cot-man-data").value = hoje;
-  }
-  if (!document.getElementById("data-import-cotacao").value) {
-    document.getElementById("data-import-cotacao").value = hoje;
   }
 
   renderDraftCotacao();
@@ -641,7 +1121,7 @@ async function carregarHistoricoCotacoes() {
           <span class="price-tag">${fmtBRL(c.valor_total)}</span>
         </div>
         <div class="mat-card-meta">
-          📅 ${c.data_cotacao || "—"} • ${c.qtd_itens} item(ns) • ${c.qtd_fornecedores} fornecedor(es)
+          📅 ${c.data_cotacao || "—"} • ${c.frete ? `🚚 ${c.frete} • ` : ""}${c.qtd_itens} item(ns) • ${c.qtd_fornecedores} fornecedor(es)
         </div>
       </div>
     `;
@@ -665,7 +1145,11 @@ async function carregarDetalheCotacao(id) {
     <div class="detail-header">
       <div>
         <h3>${c.processo}</h3>
-        <p class="muted-text">Data: ${c.data_cotacao || "—"} ${c.observacoes ? `• ${c.observacoes}` : ""}</p>
+        <p class="muted-text">
+          Data: ${c.data_cotacao || "—"}
+          ${c.frete ? ` • Frete: <strong>${c.frete}</strong>` : ""}
+          ${c.observacoes ? ` • ${c.observacoes}` : ""}
+        </p>
       </div>
       <button type="button" class="btn-danger" onclick="excluirCotacaoAtiva(${c.id})">🗑️ Excluir</button>
     </div>
@@ -673,7 +1157,7 @@ async function carregarDetalheCotacao(id) {
     <div class="table-container" style="margin-top: 0.85rem;">
       <table>
         <thead>
-          <tr><th>Material</th><th>Fornecedor</th><th>Qtd</th><th>Unit.</th><th>Subtotal</th></tr>
+          <tr><th>Material</th><th>Fornecedor</th><th>Qtd</th><th>Unit.</th><th>Total</th></tr>
         </thead>
         <tbody>
           ${itens.map((it) => `
@@ -698,7 +1182,6 @@ async function excluirCotacaoAtiva(id) {
   await carregarResumoEFiltros();
 }
 
-/* Módulo Anexos & Backup (Base64) */
 function garantirEstruturaAnexosBackup() {
   const viewPlace = document.getElementById("view-placeholder");
   if (!viewPlace || document.getElementById("anexos-backup-workspace")) return;
@@ -1001,7 +1484,6 @@ async function excluirAnexoPorId(id) {
   await Promise.all([carregarListaAnexos(), carregarResumoEFiltros()]);
 }
 
-/* Eventos */
 let debounceTimer;
 document.getElementById("filtro-busca").addEventListener("input", () => {
   clearTimeout(debounceTimer);
@@ -1156,13 +1638,13 @@ document.getElementById("form-import-base").addEventListener("submit", async (e)
   const btn = document.getElementById("btn-submit-import-base");
 
   if (!arq) {
-    setFeedback("import-base-feedback", "error", `⚠️ Selecione um arquivo <strong>.xlsx</strong> antes de importar.`);
+    setFeedback("import-base-feedback", "error", `⚠️ Selecione um arquivo antes de importar.`);
     return;
   }
 
   const textoOrig = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span> Lendo e enviando planilha...`;
+  btn.innerHTML = `<span class="spinner"></span> Lendo e enviando arquivo...`;
   setFeedback("import-base-feedback", "", `<span class="spinner"></span> <span>Lendo <strong>${arq.name}</strong> e importando itens no banco...</span>`);
 
   try {
@@ -1186,7 +1668,7 @@ document.getElementById("form-import-base").addEventListener("submit", async (e)
     if (!resp.ok) {
       const msgErro = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : (data.detail || `Falha (HTTP ${resp.status})`);
       setFeedback("import-base-feedback", "error", `❌ <span>${msgErro}</span>`);
-      showToast("Erro ao importar planilha.");
+      showToast("Erro ao importar arquivo.");
       return;
     }
 
@@ -1252,7 +1734,6 @@ document.getElementById("btn-sincronizar-vinc").addEventListener("click", async 
   }
 });
 
-/* Eventos de Cotações */
 document.getElementById("btn-add-cot-item").addEventListener("click", () => {
   const selMat = document.getElementById("cot-item-mat");
   const materialId = Number(selMat.value);
@@ -1287,6 +1768,7 @@ document.getElementById("btn-salvar-cotacao-manual").addEventListener("click", a
   const btn = e.currentTarget;
   const processo = (document.getElementById("cot-man-processo").value || "").trim();
   const dataCot = document.getElementById("cot-man-data").value || "";
+  const freteMan = document.getElementById("cot-man-frete")?.value || "";
   const fornIdRaw = document.getElementById("cot-man-forn-select").value;
   const fornNovo = (document.getElementById("cot-man-forn-novo").value || "").trim();
   const obs = (document.getElementById("cot-man-obs").value || "").trim();
@@ -1315,6 +1797,7 @@ document.getElementById("btn-salvar-cotacao-manual").addEventListener("click", a
       data_cotacao: dataCot,
       fornecedor_id: fornIdRaw ? Number(fornIdRaw) : null,
       fornecedor_nome: fornNovo,
+      frete: freteMan,
       observacoes: obs,
       itens: cotState.draftItens.map((it) => ({
         material_id: it.material_id,
@@ -1341,9 +1824,10 @@ document.getElementById("btn-salvar-cotacao-manual").addEventListener("click", a
     document.getElementById("cot-man-processo").value = "";
     document.getElementById("cot-man-forn-novo").value = "";
     document.getElementById("cot-man-obs").value = "";
+    if (document.getElementById("cot-man-frete")) document.getElementById("cot-man-frete").value = "";
     renderDraftCotacao();
 
-    setFeedback("cot-manual-feedback", "success", `✅ <span>Cotação salva com <strong>${data.itens_inseridos}</strong> item(ns)!</span>`);
+    setFeedback("cot-manual-feedback", "success", `✅ <span>Cotação salva com <strong>${data.itens_inseridos}</strong> item(ns)${data.frete ? ` • Frete <strong>${data.frete}</strong>` : ""}!</span>`);
     showToast("Cotação registrada com sucesso!");
     await carregarModuloCotacoes();
     await carregarResumoEFiltros();
@@ -1361,14 +1845,14 @@ document.getElementById("form-import-cotacao").addEventListener("submit", async 
   const btn = document.getElementById("btn-submit-import-cotacao");
 
   if (!arq) {
-    setFeedback("import-cot-feedback", "error", "⚠️ Selecione uma planilha (.xlsx ou .csv) antes de importar.");
+    setFeedback("import-cot-feedback", "error", "⚠️ Selecione um arquivo (.pdf, .xlsx, .xlsb, .xls, .csv, .txt ou .json) antes de importar.");
     return;
   }
 
   const textoOrig = btn.innerHTML;
   btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span> Lendo e processando cotação...`;
-  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Lendo <strong>${arq.name}</strong> e processando propostas...</span>`);
+  btn.innerHTML = `<span class="spinner"></span> Lendo e processando arquivo...`;
+  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Lendo <strong>${arq.name}</strong> e extraindo itens, data e frete...</span>`);
 
   try {
     const fileBase64 = await lerArquivoComoBase64(arq);
@@ -1379,6 +1863,7 @@ document.getElementById("form-import-cotacao").addEventListener("submit", async 
       data_cotacao: document.getElementById("data-import-cotacao").value || "",
       nome_aba: document.getElementById("nome-aba-cotacao").value || "",
       fornecedor_padrao: document.getElementById("forn-padrao-cotacao").value || "",
+      frete_padrao: document.getElementById("frete-import-cotacao")?.value || "",
       criar_materiais_faltantes: document.getElementById("criar-mat-faltantes").checked,
     };
 
@@ -1401,7 +1886,7 @@ document.getElementById("form-import-cotacao").addEventListener("submit", async 
     setFeedback(
       "import-cot-feedback",
       "success",
-      `✅ <span>Processo <strong>${data.processo}</strong> importado! <strong>${data.itens_inseridos}</strong> proposta(s), <strong>${data.materiais_criados}</strong> novo(s) e <strong>${data.materiais_atualizados || 0}</strong> complementado(s) sem perder dados.</span>`
+      `✅ <span>Processo <strong>${data.processo}</strong> importado (${data.data_cotacao || "—"})${data.frete ? ` • Frete <strong>${data.frete}</strong>` : ""}! <strong>${data.itens_inseridos}</strong> proposta(s), <strong>${data.materiais_criados}</strong> novo(s) e <strong>${data.materiais_atualizados || 0}</strong> complementado(s).</span>`
     );
     showToast(`Cotação "${data.processo}" importada!`);
     await carregarModuloCotacoes();
