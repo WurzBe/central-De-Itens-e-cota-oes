@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Central de Suprimentos — Materiais, Fornecedores & Cotações</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-layout">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>🧰 Central de Suprimentos</h1>
+        <p>Materiais, Fornecedores & Cotações</p>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-btn active" data-view="catalogo">🔍 Pesquisa & Catálogo</button>
+        <button class="nav-btn" data-view="cadastros">📦 Materiais & Fornecedores</button>
+        <button class="nav-btn" data-view="cotacoes">💰 Cotações & Preços</button>
+        <button class="nav-btn" data-view="anexos">📎 Anexos & Backup</button>
+      </nav>
+
+      <div class="sidebar-summary">
+        <span class="summary-label">RESUMO DO BANCO</span>
+        <div class="summary-grid">
+          <div class="mini-kpi"><span>Materiais</span><strong id="kpi-mat">—</strong></div>
+          <div class="mini-kpi"><span>Fornecedores</span><strong id="kpi-forn">—</strong></div>
+          <div class="mini-kpi"><span>Cotações</span><strong id="kpi-cot">—</strong></div>
+          <div class="mini-kpi"><span>Anexos</span><strong id="kpi-ax">—</strong></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Área Principal -->
+    <main class="main-content">
+      <section id="view-catalogo" class="view active">
+        <header class="page-header">
+          <div>
+            <h2>Pesquisa & Catálogo Técnico</h2>
+            <p>Clique em qualquer item para inspecionar especificações, histórico de preços e documentos.</p>
+          </div>
+          <div class="view-toggle">
+            <button id="btn-modo-cards" class="toggle-btn active">🗂️ Cartões</button>
+            <button id="btn-modo-tabela" class="toggle-btn">📊 Tabela</button>
+          </div>
+        </header>
+
+        <!-- Barra de Filtros -->
+        <div class="card filter-bar">
+          <input type="text" id="filtro-busca" placeholder="🔍 Buscar por descrição, código CAJ, DN (ex: 400), fabricante..." />
+          <select id="filtro-categoria">
+            <option value="">Todas as categorias</option>
+          </select>
+          <select id="filtro-material">
+            <option value="">Todos os materiais</option>
+          </select>
+          <select id="filtro-status">
+            <option value="">Todos os status</option>
+            <option value="Validado">Validado</option>
+            <option value="Em revisão">Em revisão</option>
+            <option value="Inativo">Inativo</option>
+          </select>
+        </div>
+
+        <!-- Barra de Ordenação e Contagem -->
+        <div class="toolbar">
+          <span id="contador-resultados" class="muted-text">Carregando materiais...</span>
+          <div class="toolbar-actions">
+            <select id="filtro-ordem">
+              <option value="codigo">Código CAJ (A–Z)</option>
+              <option value="descricao_asc">Descrição (A–Z)</option>
+              <option value="descricao_desc">Descrição (Z–A)</option>
+              <option value="categoria">Categoria</option>
+              <option value="dn">DN</option>
+              <option value="recentes">Mais recentes</option>
+            </select>
+            <select id="filtro-tamanho">
+              <option value="25">25 / pág</option>
+              <option value="50" selected>50 / pág</option>
+              <option value="100">100 / pág</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Grade Master-Detail -->
+        <div class="master-detail">
+          <div class="list-column">
+            <div id="lista-cards" class="cards-container"></div>
+            <div id="lista-tabela" class="table-container hidden">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Código</th>
+                    <th>Descrição</th>
+                    <th>Material</th>
+                    <th>Menor Preço</th>
+                    <th>Melhor Fornecedor</th>
+                    <th>Cots.</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody id="tabela-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="pagination">
+              <button id="btn-pag-ant" class="btn-secondary">⬅️ Anterior</button>
+              <span id="info-pagina">Página 1 de 1</span>
+              <button id="btn-pag-prox" class="btn-secondary">Próxima ➡️</button>
+            </div>
+          </div>
+
+          <!-- Painel de Detalhes -->
+          <aside class="detail-column card" id="painel-detalhe">
+            <div class="empty-state">Selecione um material na lista ao lado para ver os detalhes.</div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-placeholder" class="view">
+        <div class="card">
+          <h3 id="placeholder-titulo">Módulo em migração</h3>
+          <p class="muted-text">Esta aba será conectada aos próximos endpoints da API.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
