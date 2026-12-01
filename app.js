@@ -27,6 +27,11 @@ const cotState = {
   selectedCotId: null,
 };
 
+const anxState = {
+  meta: null,
+  anexos: [],
+};
+
 const fmtBRL = (val) => {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "Sem cotação";
   return Number(val).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
@@ -41,8 +46,27 @@ function lerArquivoComoBase64(file) {
   });
 }
 
+function dispararDownloadBase64(filename, base64Data) {
+  const b64Clean = base64Data.includes(",") ? base64Data.split(",")[1] : base64Data;
+  const binStr = atob(b64Clean);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes]);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || "download";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function showToast(msg, duration = 3500) {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
   el.classList.remove("hidden");
   setTimeout(() => el.classList.add("hidden"), duration);
@@ -222,7 +246,11 @@ function renderDetalhe() {
       : `<p class="muted-text">Sem fornecedores relacionados.</p>`;
   } else {
     tabHtml = documentos.length
-      ? documentos.map((d) => `<div class="mat-card-meta">📎 <strong>${d.tipo_documento}:</strong> ${d.nome_original}</div>`).join("")
+      ? documentos.map((d) => `
+          <div class="mat-card-meta">
+            📎 <strong>${d.tipo_documento}:</strong> ${d.nome_original}
+            ${d.id ? `<button type="button" class="btn-link" onclick="baixarAnexoPorId(${d.id})">⬇️ Baixar</button>` : ""}
+          </div>`).join("")
       : `<p class="muted-text">Nenhum arquivo técnico anexado diretamente a este item.</p>`;
   }
 
@@ -670,6 +698,309 @@ async function excluirCotacaoAtiva(id) {
   await carregarResumoEFiltros();
 }
 
+/* Módulo Anexos & Backup (Base64) */
+function garantirEstruturaAnexosBackup() {
+  const viewPlace = document.getElementById("view-placeholder");
+  if (!viewPlace || document.getElementById("anexos-backup-workspace")) return;
+
+  viewPlace.innerHTML = `
+    <div id="anexos-backup-workspace" class="workspace-stack">
+      <div class="card">
+        <div class="detail-header">
+          <div>
+            <h3>📎 Anexos & Backup</h3>
+            <p class="muted-text">Envio e download de documentos via JSON Base64 e cópia/restauração do banco de dados.</p>
+          </div>
+          <div class="subtabs">
+            <button type="button" class="tab-btn active" data-abmode="anexos">📎 Anexos</button>
+            <button type="button" class="tab-btn" data-abmode="backup">💾 Backup & Restauração</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="ab-mode-anexos" class="two-col-grid">
+        <div class="card">
+          <h4>Novo Anexo (Base64)</h4>
+          <form id="form-upload-anexo" class="form-grid">
+            <label>Vincular a
+              <select id="anexo-entidade-tipo">
+                <option value="geral">Geral</option>
+                <option value="material">Material</option>
+                <option value="fornecedor">Fornecedor</option>
+                <option value="cotacao">Cotação / Processo</option>
+              </select>
+            </label>
+            <label id="anexo-entidade-id-wrap" class="hidden">Registro vinculado
+              <select id="anexo-entidade-id"></select>
+            </label>
+            <label>Tipo de documento
+              <input type="text" id="anexo-tipo-doc" value="Proposta / Catálogo" placeholder="Ex: Datasheet, Proposta, ART..." />
+            </label>
+            <label class="span-2">Arquivo
+              <input type="file" id="arq-anexo" required />
+            </label>
+            <label class="span-2">Observações
+              <textarea id="anexo-obs" rows="2" placeholder="Observações opcionais..."></textarea>
+            </label>
+            <button type="submit" id="btn-submit-anexo" class="btn-primary span-2">📤 Anexar arquivo</button>
+          </form>
+          <div id="anexo-upload-feedback" class="import-feedback"></div>
+        </div>
+
+        <div class="card">
+          <div class="detail-header">
+            <h4>Arquivos Anexados</h4>
+            <input type="text" id="busca-anexos" placeholder="🔍 Filtrar anexos..." />
+          </div>
+          <div class="table-container" style="margin-top: 0.75rem;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Arquivo</th>
+                  <th>Tipo</th>
+                  <th>Vínculo</th>
+                  <th>Data</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody id="tabela-anexos-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="ab-mode-backup" class="two-col-grid hidden">
+        <div class="card">
+          <h4>Exportar Backup (.db em Base64)</h4>
+          <p class="muted-text">Gera e baixa uma cópia completa do banco de dados <code>central.db</code>.</p>
+          <button type="button" id="btn-exportar-backup" class="btn-primary" style="margin-top: 0.75rem;">⬇️ Baixar backup do banco</button>
+          <div id="backup-export-feedback" class="import-feedback"></div>
+        </div>
+
+        <div class="card">
+          <h4>Restaurar Backup (.db via Base64)</h4>
+          <p class="muted-text">Envia um arquivo <code>.db</code> em Base64 para restaurar os dados (salva uma cópia de segurança automática antes).</p>
+          <form id="form-restaurar-backup" class="form-grid" style="margin-top: 0.75rem;">
+            <label class="span-2">Arquivo de backup (.db)
+              <input type="file" id="arq-backup" accept=".db,.sqlite,.sqlite3" required />
+            </label>
+            <button type="submit" id="btn-restaurar-backup" class="btn-danger span-2">♻️ Restaurar banco de dados</button>
+          </form>
+          <div id="backup-restore-feedback" class="import-feedback"></div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.querySelectorAll("[data-abmode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-abmode]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const mode = btn.dataset.abmode;
+      document.getElementById("ab-mode-anexos").classList.toggle("hidden", mode !== "anexos");
+      document.getElementById("ab-mode-backup").classList.toggle("hidden", mode !== "backup");
+    });
+  });
+
+  document.getElementById("anexo-entidade-tipo").addEventListener("change", atualizarComboEntidadeAnexo);
+  document.getElementById("busca-anexos").addEventListener("input", carregarListaAnexos);
+
+  document.getElementById("form-upload-anexo").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const arq = document.getElementById("arq-anexo").files[0];
+    const btn = document.getElementById("btn-submit-anexo");
+    if (!arq) {
+      setFeedback("anexo-upload-feedback", "error", "⚠️ Selecione um arquivo para anexar.");
+      return;
+    }
+
+    const textoOrig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span> Codificando e enviando...`;
+    setFeedback("anexo-upload-feedback", "", `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> em Base64...</span>`);
+
+    try {
+      const fileBase64 = await lerArquivoComoBase64(arq);
+      const et = document.getElementById("anexo-entidade-tipo").value;
+      const eidRaw = document.getElementById("anexo-entidade-id").value;
+      const payload = {
+        filename: arq.name,
+        file_base64: fileBase64,
+        entidade_tipo: et,
+        entidade_id: et === "geral" || !eidRaw ? null : Number(eidRaw),
+        tipo_documento: document.getElementById("anexo-tipo-doc").value || "Documento técnico",
+        observacoes: document.getElementById("anexo-obs").value || "",
+      };
+
+      const resp = await fetch(`${API_URL}/anexos/upload-json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setFeedback("anexo-upload-feedback", "error", `❌ <span>${data.detail || "Falha ao anexar."}</span>`);
+        return;
+      }
+
+      e.target.reset();
+      document.getElementById("anexo-entidade-tipo").value = "geral";
+      atualizarComboEntidadeAnexo();
+      setFeedback("anexo-upload-feedback", "success", `✅ <span>Anexo <strong>${data.nome_original}</strong> salvo (${data.tamanho_kb} KB).</span>`);
+      showToast("Anexo salvo com sucesso!");
+      await Promise.all([carregarListaAnexos(), carregarResumoEFiltros()]);
+    } catch (err) {
+      setFeedback("anexo-upload-feedback", "error", `❌ <span>${err.message}</span>`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = textoOrig;
+    }
+  });
+
+  document.getElementById("btn-exportar-backup").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const textoOrig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span> Gerando backup...`;
+    setFeedback("backup-export-feedback", "", `<span class="spinner"></span> <span>Preparando arquivo do banco em Base64...</span>`);
+
+    try {
+      const resp = await fetch(`${API_URL}/backup/exportar-json`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        setFeedback("backup-export-feedback", "error", `❌ <span>${data.detail || "Erro ao exportar backup."}</span>`);
+        return;
+      }
+      dispararDownloadBase64(data.filename, data.file_base64);
+      setFeedback("backup-export-feedback", "success", `✅ <span>Backup <strong>${data.filename}</strong> (${data.tamanho_kb} KB) baixado.</span>`);
+      showToast("Backup exportado!");
+    } catch (err) {
+      setFeedback("backup-export-feedback", "error", `❌ <span>${err.message}</span>`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = textoOrig;
+    }
+  });
+
+  document.getElementById("form-restaurar-backup").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const arq = document.getElementById("arq-backup").files[0];
+    const btn = document.getElementById("btn-restaurar-backup");
+    if (!arq) {
+      setFeedback("backup-restore-feedback", "error", "⚠️ Selecione um arquivo .db para restaurar.");
+      return;
+    }
+
+    const textoOrig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner"></span> Restaurando...`;
+    setFeedback("backup-restore-feedback", "", `<span class="spinner"></span> <span>Enviando backup <strong>${arq.name}</strong> em Base64...</span>`);
+
+    try {
+      const fileBase64 = await lerArquivoComoBase64(arq);
+      const resp = await fetch(`${API_URL}/backup/restaurar-json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: arq.name, file_base64: fileBase64 }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setFeedback("backup-restore-feedback", "error", `❌ <span>${data.detail || "Falha ao restaurar backup."}</span>`);
+        return;
+      }
+      e.target.reset();
+      setFeedback("backup-restore-feedback", "success", `✅ <span>Banco restaurado a partir de <strong>${data.filename}</strong> (${data.tamanho_kb} KB).</span>`);
+      showToast("Banco de dados restaurado!");
+      await Promise.all([carregarResumoEFiltros(), carregarMateriais(), carregarListaAnexos()]);
+    } catch (err) {
+      setFeedback("backup-restore-feedback", "error", `❌ <span>${err.message}</span>`);
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = textoOrig;
+    }
+  });
+}
+
+function atualizarComboEntidadeAnexo() {
+  const tipo = document.getElementById("anexo-entidade-tipo")?.value || "geral";
+  const wrap = document.getElementById("anexo-entidade-id-wrap");
+  const sel = document.getElementById("anexo-entidade-id");
+  if (!wrap || !sel || !anxState.meta) return;
+
+  if (tipo === "geral") {
+    wrap.classList.add("hidden");
+    sel.innerHTML = "";
+    return;
+  }
+
+  wrap.classList.remove("hidden");
+  if (tipo === "material") {
+    sel.innerHTML = (anxState.meta.materiais_resumo || [])
+      .map((m) => `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao}</option>`)
+      .join("");
+  } else if (tipo === "fornecedor") {
+    sel.innerHTML = (anxState.meta.fornecedores_resumo || [])
+      .map((f) => `<option value="${f.id}">${f.razao_social}</option>`)
+      .join("");
+  } else if (tipo === "cotacao") {
+    sel.innerHTML = (anxState.meta.cotacoes_resumo || [])
+      .map((c) => `<option value="${c.id}">${c.processo} (${c.data_cotacao || "—"})</option>`)
+      .join("");
+  }
+}
+
+async function carregarModuloAnexosBackup() {
+  garantirEstruturaAnexosBackup();
+  anxState.meta = await fetch(`${API_URL}/meta-cadastros`).then((r) => r.json());
+  atualizarComboEntidadeAnexo();
+  await carregarListaAnexos();
+}
+
+async function carregarListaAnexos() {
+  const tbody = document.getElementById("tabela-anexos-tbody");
+  if (!tbody) return;
+  const q = document.getElementById("busca-anexos")?.value || "";
+  const rows = await fetch(`${API_URL}/anexos?q=${encodeURIComponent(q)}`).then((r) => r.json());
+  anxState.anexos = rows;
+
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted-text">Nenhum anexo encontrado.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows.map((a) => `
+    <tr>
+      <td>
+        <strong>${a.nome_original}</strong>
+        <div class="muted-text">${a.tamanho_kb} KB${a.observacoes ? ` • ${a.observacoes}` : ""}</div>
+      </td>
+      <td>${a.tipo_documento}</td>
+      <td>${a.referencia}</td>
+      <td>${a.data_upload || "—"}</td>
+      <td>
+        ${a.arquivo_disponivel ? `<button type="button" class="btn-link" onclick="baixarAnexoPorId(${a.id})">⬇️ Baixar</button>` : `<span class="muted-text">Sem arquivo</span>`}
+        <button type="button" class="btn-link-danger" onclick="excluirAnexoPorId(${a.id})">✖</button>
+      </td>
+    </tr>
+  `).join("");
+}
+
+async function baixarAnexoPorId(id) {
+  const resp = await fetch(`${API_URL}/anexos/${id}/download-json`);
+  const data = await resp.json();
+  if (!resp.ok) {
+    return showToast(data.detail || "Não foi possível baixar o anexo.");
+  }
+  dispararDownloadBase64(data.filename, data.file_base64);
+  showToast(`Baixando "${data.filename}"...`);
+}
+
+async function excluirAnexoPorId(id) {
+  await fetch(`${API_URL}/anexos/${id}`, { method: "DELETE" });
+  showToast("Anexo removido.");
+  await Promise.all([carregarListaAnexos(), carregarResumoEFiltros()]);
+}
+
 /* Eventos */
 let debounceTimer;
 document.getElementById("filtro-busca").addEventListener("input", () => {
@@ -731,6 +1062,8 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
     } else if (view === "catalogo") {
       await carregarResumoEFiltros();
       await carregarMateriais();
+    } else if (view === "anexos" || view === "backup" || /anexo|backup/i.test(btn.textContent || "")) {
+      await carregarModuloAnexosBackup();
     } else {
       document.getElementById("placeholder-titulo").textContent = btn.textContent;
     }
