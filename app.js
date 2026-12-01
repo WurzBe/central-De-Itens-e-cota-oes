@@ -94,6 +94,29 @@ function setFeedback(elId, type, htmlContent) {
   el.innerHTML = htmlContent;
 }
 
+function ajustarResumoLateralSemAnexos() {
+  const kpiAx = document.getElementById("kpi-ax");
+  if (kpiAx) {
+    const cardAx = kpiAx.closest(".kpi-card, .mini-kpi, .stat-card, .summary-card, div");
+    if (cardAx && cardAx.id !== "kpi-ax" && !cardAx.contains(document.getElementById("kpi-cot"))) {
+      cardAx.remove();
+    } else {
+      kpiAx.parentElement?.remove();
+    }
+  }
+
+  const kpiMat = document.getElementById("kpi-mat");
+  if (kpiMat) {
+    const cardMat = kpiMat.closest(".kpi-card, .mini-kpi, .stat-card, .summary-card") || kpiMat.parentElement;
+    if (cardMat && !cardMat.dataset.matExplorerBound) {
+      cardMat.dataset.matExplorerBound = "1";
+      cardMat.style.cursor = "pointer";
+      cardMat.title = "Clique para ver todos os materiais e empresas que fornecem";
+      cardMat.addEventListener("click", () => abrirExploradorMateriais(""));
+    }
+  }
+}
+
 function garantirEstilosExploradorMateriais() {
   if (document.getElementById("estilo-explorador-materiais")) return;
   const style = document.createElement("style");
@@ -123,34 +146,6 @@ function garantirEstilosExploradorMateriais() {
       background: #0f172a;
       color: #fff;
       border-color: #0f172a;
-    }
-    .square-trigger-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
-      border: 1.5px solid #2563eb;
-      background: #eff6ff;
-      color: #1d4ed8;
-      font-size: 0.9rem;
-      font-weight: 700;
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: all 0.15s ease;
-    }
-    .square-trigger-btn:hover {
-      background: #2563eb;
-      color: #fff;
-    }
-    .mat-card-row {
-      display: flex;
-      align-items: center;
-      gap: 0.55rem;
-    }
-    .mat-card-row > .mat-card {
-      flex: 1;
     }
     .mat-explorer-backdrop {
       position: fixed;
@@ -407,9 +402,6 @@ function garantirVisaoItensEMateriais() {
     <button type="button" id="btn-escopo-materiais" class="sep-mode-chip" onclick="alternarEscopoCatalogo('materiais_itens')">
       🧱 Materiais dos itens
     </button>
-    <button type="button" class="square-trigger-btn" title="Abrir todos os materiais e empresas" onclick="abrirExploradorMateriais('')">
-      ◻
-    </button>
   `;
   listaCards.parentNode.insertBefore(bar, listaCards);
 }
@@ -437,17 +429,12 @@ async function alternarEscopoCatalogo(escopo) {
   listaCards.innerHTML = grupos.map((g) => {
     const escNome = g.material_fabricacao.replace(/'/g, "\\'");
     return `
-      <div class="mat-card-row">
-        <div class="mat-card" onclick="abrirExploradorMateriais('${escNome}')">
-          <div class="mat-card-top">
-            <span>🧱 ${g.material_fabricacao}</span>
-            <span class="price-tag">${g.qtd_fornecedores} empresa(s)</span>
-          </div>
-          <div class="mat-card-meta">${g.qtd_itens} item(ns) cadastrados • Clique para ver fornecedores</div>
+      <div class="mat-card" onclick="abrirExploradorMateriais('${escNome}')">
+        <div class="mat-card-top">
+          <span>🧱 ${g.material_fabricacao}</span>
+          <span class="price-tag">${g.qtd_fornecedores} empresa(s)</span>
         </div>
-        <button type="button" class="square-trigger-btn" title="Ver empresas de ${g.material_fabricacao}" onclick="event.stopPropagation(); abrirExploradorMateriais('${escNome}')">
-          ◻
-        </button>
+        <div class="mat-card-meta">${g.qtd_itens} item(ns) cadastrados • Clique para ver fornecedores</div>
       </div>
     `;
   }).join("");
@@ -530,7 +517,9 @@ async function carregarResumoEFiltros() {
   document.getElementById("kpi-mat").textContent = resResumo.materiais;
   document.getElementById("kpi-forn").textContent = resResumo.fornecedores;
   document.getElementById("kpi-cot").textContent = resResumo.cotacoes;
-  document.getElementById("kpi-ax").textContent = resResumo.anexos;
+  const kpiAx = document.getElementById("kpi-ax");
+  if (kpiAx) kpiAx.textContent = resResumo.anexos;
+  ajustarResumoLateralSemAnexos();
 
   const selCat = document.getElementById("filtro-categoria");
   selCat.innerHTML = `<option value="">Todas as categorias</option>` +
@@ -616,28 +605,6 @@ function renderLista() {
   }).join("");
 
   garantirVisaoItensEMateriais();
-  if (matExplorerState.escopoAtivo === "itens") {
-    const cards = Array.from(containerCards.querySelectorAll(".mat-card"));
-    cards.forEach((cardEl, idx) => {
-      const item = state.items[idx];
-      if (!item) return;
-      const wrapper = document.createElement("div");
-      wrapper.className = "mat-card-row";
-      cardEl.parentNode.insertBefore(wrapper, cardEl);
-      wrapper.appendChild(cardEl);
-
-      const sqBtn = document.createElement("button");
-      sqBtn.type = "button";
-      sqBtn.className = "square-trigger-btn";
-      sqBtn.title = `Ver materiais e empresas (${item.material_fabricacao || "Todos"})`;
-      sqBtn.textContent = "◻";
-      sqBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        abrirExploradorMateriais(item.material_fabricacao || "");
-      });
-      wrapper.appendChild(sqBtn);
-    });
-  }
 
   tbody.innerHTML = state.items.map((m) => {
     const selected = m.id === state.selectedId ? "selected" : "";
