@@ -76,6 +76,11 @@ async function carregarResumoEFiltros() {
 }
 
 async function carregarMateriais() {
+  const buscaInput = document.getElementById("filtro-busca");
+  if (buscaInput) {
+    buscaInput.placeholder = "🔍 Buscar por código (dígitos), descrição, DN, fabricante...";
+  }
+
   const params = new URLSearchParams({
     q: document.getElementById("filtro-busca").value,
     categoria: document.getElementById("filtro-categoria").value,
@@ -117,7 +122,7 @@ function renderLista() {
   containerCards.innerHTML = state.items.map((m) => {
     const selected = m.id === state.selectedId ? "selected" : "";
     const specs = [
-      m.codigo ? `<span class="code-tag">${m.codigo}</span>` : "",
+      m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "",
       m.material_fabricacao || "",
       m.dn ? `DN ${m.dn}` : "",
       m.pn || "",
@@ -220,7 +225,7 @@ function renderDetalhe() {
 
   painel.innerHTML = `
     <div class="detail-header">
-      <h3>${m.codigo ? `<span class="code-tag">[${m.codigo}]</span> ` : ""}${m.descricao}</h3>
+      <h3>${m.codigo ? `<span class="code-tag">[#${m.codigo}]</span> ` : ""}${m.descricao}</h3>
       <select onchange="alterarStatus(${m.id}, this.value)">
         ${["Em revisão", "Validado", "Inativo"].map((st) =>
           `<option value="${st}" ${m.status === st ? "selected" : ""}>${st}</option>`
@@ -286,7 +291,7 @@ async function carregarModuloCadastros() {
   preencherSelect("vinc-tipo-select", meta.opcoes.tipos_relacao, (t) => t);
 
   document.getElementById("vinc-mat-select").innerHTML = meta.materiais_resumo
-    .map((m) => `<option value="${m.id}">${m.descricao} (DN ${m.dn || "—"})</option>`)
+    .map((m) => `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao} (DN ${m.dn || "—"})</option>`)
     .join("");
 
   document.getElementById("vinc-forn-select").innerHTML = meta.fornecedores_resumo
@@ -321,7 +326,7 @@ async function carregarGestaoMateriais() {
 
   lista.innerHTML = rows.slice(0, 80).map((m) => {
     const sel = m.id === cadState.selectedMatId ? "selected" : "";
-    const meta = [m.codigo ? `<span class="code-tag">${m.codigo}</span>` : "", m.material_fabricacao, m.dn ? `DN ${m.dn}` : "", m.categoria]
+    const meta = [m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "", m.material_fabricacao, m.dn ? `DN ${m.dn}` : "", m.categoria]
       .filter(Boolean).join(" • ");
     return `
       <div class="mat-card ${sel}" onclick="selecionarGestaoMaterial(${m.id})">
@@ -350,7 +355,7 @@ function renderFormEdicaoMaterial() {
     <h4>Editando: ${item.descricao}</h4>
     <form id="form-editar-mat-ativo" class="form-grid">
       <label>Descrição * <input type="text" name="descricao" value="${item.descricao}" required /></label>
-      <label>Código interno / CAJ <input type="text" name="codigo" value="${item.codigo || ""}" /></label>
+      <label>Código (apenas dígitos) <input type="text" name="codigo" value="${item.codigo || ""}" /></label>
       <label>Categoria <select name="categoria">${opts(cadState.meta.opcoes.categorias, item.categoria)}</select></label>
       <label>Subcategoria <input type="text" name="subcategoria" value="${item.subcategoria || ""}" /></label>
       <label>Status <select name="status">${opts(cadState.meta.opcoes.status, item.status)}</select></label>
@@ -508,7 +513,7 @@ async function carregarModuloCotacoes() {
 
   const selMat = document.getElementById("cot-item-mat");
   selMat.innerHTML = cotState.materiaisResumo
-    .map((m) => `<option value="${m.id}">${m.codigo ? `[${m.codigo}] ` : ""}${m.descricao}${m.dn ? ` (DN ${m.dn})` : ""}</option>`)
+    .map((m) => `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao}${m.dn ? ` (DN ${m.dn})` : ""}</option>`)
     .join("");
 
   const hoje = new Date().toISOString().slice(0, 10);
@@ -828,7 +833,7 @@ document.getElementById("form-import-base").addEventListener("submit", async (e)
     setFeedback(
       "import-base-feedback",
       "success",
-      `✅ <span>Importação concluída! <strong>${data.inseridos}</strong> inserido(s), <strong>${data.atualizados}</strong> atualizado(s) e <strong>${data.ignorados}</strong> mantido(s) (de ${data.linhas_lidas} linhas válidas).</span>`
+      `✅ <span>Importação concluída! <strong>${data.inseridos}</strong> novo(s), <strong>${data.atualizados}</strong> complementado(s) sem perder dados e <strong>${data.ignorados}</strong> mantido(s) (de ${data.linhas_lidas} linhas válidas).</span>`
     );
     showToast(`Importados: ${data.inseridos} novos!`);
     await carregarModuloCadastros();
@@ -1036,7 +1041,7 @@ document.getElementById("form-import-cotacao").addEventListener("submit", async 
     setFeedback(
       "import-cot-feedback",
       "success",
-      `✅ <span>Processo <strong>${data.processo}</strong> importado! <strong>${data.itens_inseridos}</strong> proposta(s) lançada(s), <strong>${data.materiais_criados}</strong> material(is) novo(s) e <strong>${data.linhas_ignoradas}</strong> linha(s) ignorada(s).</span>`
+      `✅ <span>Processo <strong>${data.processo}</strong> importado! <strong>${data.itens_inseridos}</strong> proposta(s), <strong>${data.materiais_criados}</strong> novo(s) e <strong>${data.materiais_atualizados || 0}</strong> complementado(s) sem perder dados.</span>`
     );
     showToast(`Cotação "${data.processo}" importada!`);
     await carregarModuloCotacoes();
