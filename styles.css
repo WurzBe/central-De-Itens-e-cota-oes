@@ -39,6 +39,7 @@ body {
 .brand h1 {
   font-size: 1.12rem;
   background: linear-gradient(95deg, #fb923c, #38bdf8);
+  background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
 }
