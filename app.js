@@ -133,19 +133,26 @@ function garantirEstilosExploradorMateriais() {
       display: inline-flex;
       align-items: center;
       gap: 0.45rem;
-      padding: 0.4rem 0.75rem;
+      padding: 0.42rem 0.8rem;
       border-radius: 8px;
-      border: 1px solid #cbd5e1;
-      background: #fff;
-      color: #1e293b;
+      border: 1px solid #263042;
+      background: #111722;
+      color: #8b9bb4;
       font-size: 0.85rem;
       font-weight: 600;
       cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .sep-mode-chip:hover {
+      background: #182232;
+      color: #cbd5e1;
+      border-color: #36455f;
     }
     .sep-mode-chip.active {
-      background: #0f172a;
-      color: #fff;
-      border-color: #0f172a;
+      background: #2b4c7e;
+      color: #f8fafc;
+      border-color: #4f7ec4;
+      box-shadow: 0 0 0 1px rgba(79, 126, 196, 0.25);
     }
     .mat-explorer-backdrop {
       position: fixed;
