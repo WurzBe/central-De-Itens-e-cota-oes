@@ -203,13 +203,16 @@
             <h3>📥 Importar Catálogo Base (Aba "Base de itens")</h3>
             <p class="muted-text">Importa em lote os itens da planilha base para a tabela <code>materiais</code> sem apagar dados existentes.</p>
             <form id="form-import-base" class="form-grid">
-              <label>Planilha base (.xlsx) <input type="file" id="arq-base-itens" accept=".xlsx" required /></label>
+              <label>Planilha base (.xlsx) <input type="file" id="arq-base-itens" accept=".xlsx" /></label>
               <label>Nome da aba <input type="text" id="nome-aba-base" value="Base de itens" /></label>
               <label class="checkbox-row span-2">
                 <input type="checkbox" id="sobrescrever-base" /> Atualizar descrição e especificações de códigos já existentes
               </label>
-              <button type="submit" class="btn-primary span-2">🚀 Importar "Base de itens" para o catálogo</button>
+              <button type="submit" id="btn-submit-import-base" class="btn-primary span-2">
+                🚀 Importar "Base de itens" para o catálogo
+              </button>
             </form>
+            <div id="import-base-feedback" class="import-feedback hidden"></div>
           </div>
         </div>
 
