@@ -19,8 +19,16 @@ const cadState = {
   selectedFornId: null,
 };
 
+const cotState = {
+  materiaisResumo: [],
+  fornecedoresResumo: [],
+  draftItens: [],
+  cotacoes: [],
+  selectedCotId: null,
+};
+
 const fmtBRL = (val) => {
-  if (val === null || val === undefined) return "Sem cotação";
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "Sem cotação";
   return Number(val).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 };
 
@@ -29,6 +37,13 @@ function showToast(msg, duration = 3500) {
   el.textContent = msg;
   el.classList.remove("hidden");
   setTimeout(() => el.classList.add("hidden"), duration);
+}
+
+function setFeedback(elId, type, htmlContent) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.className = `import-feedback ${type || ""}`.trim();
+  el.innerHTML = htmlContent;
 }
 
 async function carregarResumoEFiltros() {
@@ -472,6 +487,148 @@ async function carregarVinculos() {
   `).join("");
 }
 
+/* Módulo Cotações & Preços */
+async function carregarModuloCotacoes() {
+  const meta = await fetch(`${API_URL}/meta-cadastros`).then((r) => r.json());
+  cotState.materiaisResumo = meta.materiais_resumo || [];
+  cotState.fornecedoresResumo = meta.fornecedores_resumo || [];
+
+  const selForn = document.getElementById("cot-man-forn-select");
+  selForn.innerHTML = `<option value="">-- Selecione um fornecedor --</option>` +
+    cotState.fornecedoresResumo.map((f) => `<option value="${f.id}">${f.razao_social}</option>`).join("");
+
+  const selMat = document.getElementById("cot-item-mat");
+  selMat.innerHTML = cotState.materiaisResumo
+    .map((m) => `<option value="${m.id}">${m.codigo ? `[${m.codigo}] ` : ""}${m.descricao}${m.dn ? ` (DN ${m.dn})` : ""}</option>`)
+    .join("");
+
+  const hoje = new Date().toISOString().slice(0, 10);
+  if (!document.getElementById("cot-man-data").value) {
+    document.getElementById("cot-man-data").value = hoje;
+  }
+  if (!document.getElementById("data-import-cotacao").value) {
+    document.getElementById("data-import-cotacao").value = hoje;
+  }
+
+  renderDraftCotacao();
+  await carregarHistoricoCotacoes();
+}
+
+function renderDraftCotacao() {
+  const tbody = document.getElementById("cot-draft-tbody");
+  if (!cotState.draftItens.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum item adicionado ainda.</td></tr>`;
+    document.getElementById("cot-draft-total").textContent = `Total da Cotação: ${fmtBRL(0)}`;
+    return;
+  }
+
+  let total = 0;
+  tbody.innerHTML = cotState.draftItens.map((it, idx) => {
+    const sub = it.quantidade * it.preco_unitario;
+    total += sub;
+    return `
+      <tr>
+        <td>${it.material_label}</td>
+        <td>${it.quantidade}</td>
+        <td>${it.unidade}</td>
+        <td>${fmtBRL(it.preco_unitario)}</td>
+        <td><strong>${fmtBRL(sub)}</strong></td>
+        <td>${it.prazo_entrega || "—"}</td>
+        <td><button type="button" class="btn-link-danger" onclick="removerDraftItem(${idx})">✖ Remover</button></td>
+      </tr>
+    `;
+  }).join("");
+
+  document.getElementById("cot-draft-total").textContent = `Total da Cotação: ${fmtBRL(total)}`;
+}
+
+function removerDraftItem(idx) {
+  cotState.draftItens.splice(idx, 1);
+  renderDraftCotacao();
+}
+
+async function carregarHistoricoCotacoes() {
+  const q = document.getElementById("busca-cotacoes").value || "";
+  const rows = await fetch(`${API_URL}/cotacoes?q=${encodeURIComponent(q)}`).then((r) => r.json());
+  cotState.cotacoes = rows;
+
+  const lista = document.getElementById("lista-cotacoes");
+  if (!rows.length) {
+    lista.innerHTML = `<p class="muted-text">Nenhuma cotação encontrada.</p>`;
+    document.getElementById("detalhe-cotacao-container").innerHTML = `<p class="muted-text">Sem cotação selecionada.</p>`;
+    return;
+  }
+
+  if (!rows.some((r) => r.id === cotState.selectedCotId)) {
+    cotState.selectedCotId = rows[0].id;
+  }
+
+  lista.innerHTML = rows.map((c) => {
+    const sel = c.id === cotState.selectedCotId ? "selected" : "";
+    return `
+      <div class="mat-card ${sel}" onclick="selecionarCotacao(${c.id})">
+        <div class="mat-card-top">
+          <span>${c.processo}</span>
+          <span class="price-tag">${fmtBRL(c.valor_total)}</span>
+        </div>
+        <div class="mat-card-meta">
+          📅 ${c.data_cotacao || "—"} • ${c.qtd_itens} item(ns) • ${c.qtd_fornecedores} fornecedor(es)
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  await carregarDetalheCotacao(cotState.selectedCotId);
+}
+
+async function selecionarCotacao(id) {
+  cotState.selectedCotId = id;
+  await carregarHistoricoCotacoes();
+}
+
+async function carregarDetalheCotacao(id) {
+  const cont = document.getElementById("detalhe-cotacao-container");
+  if (!id) return;
+  const data = await fetch(`${API_URL}/cotacoes/${id}`).then((r) => r.json());
+  const { cotacao: c, itens } = data;
+
+  cont.innerHTML = `
+    <div class="detail-header">
+      <div>
+        <h3>${c.processo}</h3>
+        <p class="muted-text">Data: ${c.data_cotacao || "—"} ${c.observacoes ? `• ${c.observacoes}` : ""}</p>
+      </div>
+      <button type="button" class="btn-danger" onclick="excluirCotacaoAtiva(${c.id})">🗑️ Excluir</button>
+    </div>
+
+    <div class="table-container" style="margin-top: 0.85rem;">
+      <table>
+        <thead>
+          <tr><th>Material</th><th>Fornecedor</th><th>Qtd</th><th>Unit.</th><th>Subtotal</th></tr>
+        </thead>
+        <tbody>
+          ${itens.map((it) => `
+            <tr>
+              <td>${it.material}</td>
+              <td>${it.fornecedor}</td>
+              <td>${it.quantidade} ${it.unidade}</td>
+              <td>${fmtBRL(it.preco_unitario)}</td>
+              <td><strong>${fmtBRL(it.subtotal)}</strong></td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function excluirCotacaoAtiva(id) {
+  await fetch(`${API_URL}/cotacoes/${id}`, { method: "DELETE" });
+  showToast("Cotação excluída.");
+  await carregarHistoricoCotacoes();
+  await carregarResumoEFiltros();
+}
+
 /* Eventos */
 let debounceTimer;
 document.getElementById("filtro-busca").addEventListener("input", () => {
@@ -520,13 +677,16 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
 
     document.getElementById("view-catalogo").classList.toggle("active", view === "catalogo");
     document.getElementById("view-cadastros").classList.toggle("active", view === "cadastros");
+    document.getElementById("view-cotacoes").classList.toggle("active", view === "cotacoes");
     document.getElementById("view-placeholder").classList.toggle(
       "active",
-      view !== "catalogo" && view !== "cadastros"
+      view !== "catalogo" && view !== "cadastros" && view !== "cotacoes"
     );
 
     if (view === "cadastros") {
       await carregarModuloCadastros();
+    } else if (view === "cotacoes") {
+      await carregarModuloCotacoes();
     } else if (view === "catalogo") {
       await carregarResumoEFiltros();
       await carregarMateriais();
@@ -569,6 +729,19 @@ document.querySelectorAll("[data-fornmode]").forEach((btn) => {
   });
 });
 
+document.querySelectorAll("[data-cotmode]").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    document.querySelectorAll("[data-cotmode]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    ["manual", "import", "historico"].forEach((m) => {
+      document.getElementById(`cot-mode-${m}`).classList.toggle("hidden", m !== btn.dataset.cotmode);
+    });
+    if (btn.dataset.cotmode === "historico") {
+      await carregarHistoricoCotacoes();
+    }
+  });
+});
+
 document.getElementById("form-novo-material").addEventListener("submit", async (e) => {
   e.preventDefault();
   const fd = new FormData(e.target);
@@ -605,22 +778,18 @@ document.getElementById("btn-preencher-specs").addEventListener("click", async (
 
 document.getElementById("form-import-base").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const arqInput = document.getElementById("arq-base-itens");
-  const arq = arqInput.files[0];
-  const feedback = document.getElementById("import-base-feedback");
+  const arq = document.getElementById("arq-base-itens").files[0];
   const btn = document.getElementById("btn-submit-import-base");
 
   if (!arq) {
-    feedback.className = "import-feedback error";
-    feedback.innerHTML = `⚠️ Selecione um arquivo <strong>.xlsx</strong> antes de importar.`;
+    setFeedback("import-base-feedback", "error", `⚠️ Selecione um arquivo <strong>.xlsx</strong> antes de importar.`);
     return;
   }
 
   const textoOrig = btn.innerHTML;
   btn.disabled = true;
   btn.innerHTML = `<span class="spinner"></span> Enviando e importando planilha...`;
-  feedback.className = "import-feedback";
-  feedback.innerHTML = `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> e processando itens no banco...</span>`;
+  setFeedback("import-base-feedback", "", `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> e processando itens no banco...</span>`);
 
   try {
     const fd = new FormData();
@@ -628,37 +797,28 @@ document.getElementById("form-import-base").addEventListener("submit", async (e)
     fd.append("nome_aba", document.getElementById("nome-aba-base").value || "Base de itens");
     fd.append("sobrescrever_existentes", document.getElementById("sobrescrever-base").checked ? "true" : "false");
 
-    const resp = await fetch(`${API_URL}/gestao/materiais/importar-base`, {
-      method: "POST",
-      body: fd,
-    });
-
+    const resp = await fetch(`${API_URL}/gestao/materiais/importar-base`, { method: "POST", body: fd });
     const rawText = await resp.text();
     let data = {};
-    try {
-      data = JSON.parse(rawText);
-    } catch {
-      data = { detail: rawText || `Erro HTTP ${resp.status}` };
-    }
+    try { data = JSON.parse(rawText); } catch { data = { detail: rawText || `Erro HTTP ${resp.status}` }; }
 
     if (!resp.ok) {
-      const msgErro = Array.isArray(data.detail)
-        ? data.detail.map((d) => d.msg).join("; ")
-        : (data.detail || `Falha na importação (HTTP ${resp.status})`);
-      feedback.className = "import-feedback error";
-      feedback.innerHTML = `❌ <span>${msgErro}</span>`;
+      const msgErro = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : (data.detail || `Falha (HTTP ${resp.status})`);
+      setFeedback("import-base-feedback", "error", `❌ <span>${msgErro}</span>`);
       showToast("Erro ao importar planilha.");
       return;
     }
 
-    feedback.className = "import-feedback success";
-    feedback.innerHTML = `✅ <span>Importação concluída! <strong>${data.inseridos}</strong> inserido(s), <strong>${data.atualizados}</strong> atualizado(s) e <strong>${data.ignorados}</strong> mantido(s) (de ${data.linhas_lidas} linhas válidas).</span>`;
+    setFeedback(
+      "import-base-feedback",
+      "success",
+      `✅ <span>Importação concluída! <strong>${data.inseridos}</strong> inserido(s), <strong>${data.atualizados}</strong> atualizado(s) e <strong>${data.ignorados}</strong> mantido(s) (de ${data.linhas_lidas} linhas válidas).</span>`
+    );
     showToast(`Importados: ${data.inseridos} novos!`);
     await carregarModuloCadastros();
     await carregarResumoEFiltros();
   } catch (err) {
-    feedback.className = "import-feedback error";
-    feedback.innerHTML = `❌ <span>Não foi possível conectar ao servidor (${err.message}). Verifique se o <code>uvicorn</code> está rodando e se <code>python-multipart</code> e <code>openpyxl</code> estão instalados.</span>`;
+    setFeedback("import-base-feedback", "error", `❌ <span>Falha de conexão com o servidor (${err.message}).</span>`);
   } finally {
     btn.disabled = false;
     btn.innerHTML = textoOrig;
@@ -711,9 +871,166 @@ document.getElementById("btn-sincronizar-vinc").addEventListener("click", async 
   }
 });
 
+/* Eventos de Cotações */
+document.getElementById("btn-add-cot-item").addEventListener("click", () => {
+  const selMat = document.getElementById("cot-item-mat");
+  const materialId = Number(selMat.value);
+  const materialLabel = selMat.options[selMat.selectedIndex]?.text || "";
+  const qtd = Number(document.getElementById("cot-item-qtd").value || 1);
+  const unid = (document.getElementById("cot-item-unid").value || "un").trim();
+  const preco = Number(document.getElementById("cot-item-preco").value || 0);
+  const prazo = (document.getElementById("cot-item-prazo").value || "").trim();
+  const obs = (document.getElementById("cot-item-obs").value || "").trim();
+
+  if (!materialId || preco <= 0) {
+    return showToast("Selecione o material e informe um preço unitário maior que zero.");
+  }
+
+  cotState.draftItens.push({
+    material_id: materialId,
+    material_label: materialLabel,
+    quantidade: qtd > 0 ? qtd : 1,
+    unidade: unid || "un",
+    preco_unitario: preco,
+    prazo_entrega: prazo,
+    observacoes: obs,
+  });
+
+  document.getElementById("cot-item-preco").value = "";
+  document.getElementById("cot-item-prazo").value = "";
+  document.getElementById("cot-item-obs").value = "";
+  renderDraftCotacao();
+});
+
+document.getElementById("btn-salvar-cotacao-manual").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const processo = (document.getElementById("cot-man-processo").value || "").trim();
+  const dataCot = document.getElementById("cot-man-data").value || "";
+  const fornIdRaw = document.getElementById("cot-man-forn-select").value;
+  const fornNovo = (document.getElementById("cot-man-forn-novo").value || "").trim();
+  const obs = (document.getElementById("cot-man-obs").value || "").trim();
+
+  if (!processo) {
+    setFeedback("cot-manual-feedback", "error", "⚠️ Informe o código ou nome do processo.");
+    return;
+  }
+  if (!fornIdRaw && !fornNovo) {
+    setFeedback("cot-manual-feedback", "error", "⚠️ Selecione um fornecedor cadastrado ou digite o nome de um novo.");
+    return;
+  }
+  if (!cotState.draftItens.length) {
+    setFeedback("cot-manual-feedback", "error", "⚠️ Adicione ao menos um item na lista antes de salvar.");
+    return;
+  }
+
+  const textoOrig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span> Salvando cotação...`;
+  setFeedback("cot-manual-feedback", "", `<span class="spinner"></span> <span>Gravando processo e itens no banco...</span>`);
+
+  try {
+    const payload = {
+      processo,
+      data_cotacao: dataCot,
+      fornecedor_id: fornIdRaw ? Number(fornIdRaw) : null,
+      fornecedor_nome: fornNovo,
+      observacoes: obs,
+      itens: cotState.draftItens.map((it) => ({
+        material_id: it.material_id,
+        quantidade: it.quantidade,
+        unidade: it.unidade,
+        preco_unitario: it.preco_unitario,
+        prazo_entrega: it.prazo_entrega,
+        observacoes: it.observacoes,
+      })),
+    };
+
+    const resp = await fetch(`${API_URL}/cotacoes/manual`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setFeedback("cot-manual-feedback", "error", `❌ <span>${data.detail || "Erro ao salvar cotação."}</span>`);
+      return;
+    }
+
+    cotState.draftItens = [];
+    document.getElementById("cot-man-processo").value = "";
+    document.getElementById("cot-man-forn-novo").value = "";
+    document.getElementById("cot-man-obs").value = "";
+    renderDraftCotacao();
+
+    setFeedback("cot-manual-feedback", "success", `✅ <span>Cotação salva com <strong>${data.itens_inseridos}</strong> item(ns)!</span>`);
+    showToast("Cotação registrada com sucesso!");
+    await carregarModuloCotacoes();
+    await carregarResumoEFiltros();
+  } catch (err) {
+    setFeedback("cot-manual-feedback", "error", `❌ <span>Falha de conexão (${err.message}).</span>`);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = textoOrig;
+  }
+});
+
+document.getElementById("form-import-cotacao").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const arq = document.getElementById("arq-cotacao").files[0];
+  const btn = document.getElementById("btn-submit-import-cotacao");
+
+  if (!arq) {
+    setFeedback("import-cot-feedback", "error", "⚠️ Selecione uma planilha (.xlsx ou .csv) antes de importar.");
+    return;
+  }
+
+  const textoOrig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = `<span class="spinner"></span> Enviando e processando cotação...`;
+  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Enviando <strong>${arq.name}</strong> e lendo propostas...</span>`);
+
+  try {
+    const fd = new FormData();
+    fd.append("arquivo", arq);
+    fd.append("processo", document.getElementById("proc-import-cotacao").value || "");
+    fd.append("data_cotacao", document.getElementById("data-import-cotacao").value || "");
+    fd.append("nome_aba", document.getElementById("nome-aba-cotacao").value || "");
+    fd.append("fornecedor_padrao", document.getElementById("forn-padrao-cotacao").value || "");
+    fd.append("criar_materiais_faltantes", document.getElementById("criar-mat-faltantes").checked ? "true" : "false");
+
+    const resp = await fetch(`${API_URL}/cotacoes/importar`, { method: "POST", body: fd });
+    const rawText = await resp.text();
+    let data = {};
+    try { data = JSON.parse(rawText); } catch { data = { detail: rawText || `Erro HTTP ${resp.status}` }; }
+
+    if (!resp.ok) {
+      const msgErro = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : (data.detail || `Falha (HTTP ${resp.status})`);
+      setFeedback("import-cot-feedback", "error", `❌ <span>${msgErro}</span>`);
+      showToast("Erro ao importar cotação.");
+      return;
+    }
+
+    setFeedback(
+      "import-cot-feedback",
+      "success",
+      `✅ <span>Processo <strong>${data.processo}</strong> importado! <strong>${data.itens_inseridos}</strong> proposta(s) lançada(s), <strong>${data.materiais_criados}</strong> material(is) novo(s) e <strong>${data.linhas_ignoradas}</strong> linha(s) ignorada(s).</span>`
+    );
+    showToast(`Cotação "${data.processo}" importada!`);
+    await carregarModuloCotacoes();
+    await carregarResumoEFiltros();
+  } catch (err) {
+    setFeedback("import-cot-feedback", "error", `❌ <span>Falha de conexão (${err.message}).</span>`);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = textoOrig;
+  }
+});
+
 document.getElementById("busca-gestao-mat").addEventListener("input", carregarGestaoMateriais);
 document.getElementById("filtro-status-gestao-mat").addEventListener("change", carregarGestaoMateriais);
 document.getElementById("busca-gestao-forn").addEventListener("input", carregarGestaoFornecedores);
+document.getElementById("busca-cotacoes").addEventListener("input", carregarHistoricoCotacoes);
+document.getElementById("btn-atualizar-cotacoes").addEventListener("click", carregarHistoricoCotacoes);
 
 (async () => {
   await carregarResumoEFiltros();
