@@ -284,11 +284,112 @@
         </div>
       </section>
 
-      <!-- Placeholder para Cotações e Anexos -->
+      <!-- 3. Cotações & Preços -->
+      <section id="view-cotacoes" class="view">
+        <header class="page-header">
+          <div>
+            <h2>Cotações & Preços</h2>
+            <p>Lance propostas manualmente, importe planilhas comparativas e inspecione o histórico de processos.</p>
+          </div>
+        </header>
+
+        <div class="tabs cot-subtabs">
+          <button class="tab-btn active" data-cotmode="manual">✍️ Lançamento Manual</button>
+          <button class="tab-btn" data-cotmode="import">📥 Importar Planilha de Cotação</button>
+          <button class="tab-btn" data-cotmode="historico">📋 Histórico & Processos</button>
+        </div>
+
+        <!-- Lançamento Manual -->
+        <div id="cot-mode-manual" class="card">
+          <h3>Nova Cotação Manual</h3>
+          <form id="form-cotacao-manual" class="form-grid">
+            <label>Processo / Requisição * <input type="text" id="cot-man-processo" placeholder="Ex: RC-2026-042" required /></label>
+            <label>Data da cotação * <input type="date" id="cot-man-data" required /></label>
+            <label>Fornecedor cadastrado <select id="cot-man-forn-select"></select></label>
+            <label>Ou digitar novo fornecedor <input type="text" id="cot-man-forn-novo" placeholder="Nome do fornecedor..." /></label>
+            <label class="span-2">Observações gerais <input type="text" id="cot-man-obs" placeholder="Condições de pagamento, frete, validade..." /></label>
+          </form>
+
+          <div class="cot-item-adder">
+            <h4>Adicionar Item à Cotação</h4>
+            <div class="item-adder-grid">
+              <label class="span-2">Material * <select id="cot-item-mat"></select></label>
+              <label>Quantidade <input type="number" id="cot-item-qtd" step="0.01" min="0.01" value="1" /></label>
+              <label>Unidade <input type="text" id="cot-item-unid" value="un" /></label>
+              <label>Preço unitário (R$) * <input type="number" id="cot-item-preco" step="0.01" min="0.01" placeholder="0.00" /></label>
+              <label>Prazo entrega <input type="text" id="cot-item-prazo" placeholder="Ex: 15 dias" /></label>
+              <label class="span-2">Obs. do item <input type="text" id="cot-item-obs" /></label>
+              <button type="button" id="btn-add-cot-item" class="btn-secondary span-2">➕ Incluir item na lista</button>
+            </div>
+          </div>
+
+          <div class="table-container cot-draft-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>Material</th>
+                  <th>Qtd</th>
+                  <th>Unid.</th>
+                  <th>Preço Unit.</th>
+                  <th>Subtotal</th>
+                  <th>Prazo</th>
+                  <th>Ação</th>
+                </tr>
+              </thead>
+              <tbody id="cot-draft-tbody">
+                <tr><td colspan="7" class="muted-text">Nenhum item adicionado ainda.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="cot-submit-bar">
+            <strong id="cot-draft-total">Total da Cotação: R$ 0,00</strong>
+            <button type="button" id="btn-salvar-cotacao-manual" class="btn-primary">💾 Salvar Cotação Completa</button>
+          </div>
+          <div id="cot-manual-feedback" class="import-feedback hidden"></div>
+        </div>
+
+        <!-- Importar Planilha de Cotação -->
+        <div id="cot-mode-import" class="card hidden">
+          <h3>📥 Importar Planilha de Cotação (.xlsx ou .csv)</h3>
+          <p class="muted-text">Suporta planilhas com coluna de preço/fornecedor ou múltiplas colunas de preço por fornecedor.</p>
+          <form id="form-import-cotacao" class="form-grid">
+            <label>Arquivo (.xlsx / .csv) * <input type="file" id="arq-cotacao" accept=".xlsx,.xls,.csv" /></label>
+            <label>Nome da aba (se .xlsx) <input type="text" id="nome-aba-cotacao" placeholder="Deixe vazio para a 1ª aba" /></label>
+            <label>Processo / Referência <input type="text" id="proc-import-cotacao" placeholder="Ex: Cotação Válvulas 2026" /></label>
+            <label>Data da cotação <input type="date" id="data-import-cotacao" /></label>
+            <label class="span-2">Fornecedor padrão (se não houver coluna de fornecedor) <input type="text" id="forn-padrao-cotacao" placeholder="Ex: Fornecedor ABC" /></label>
+            <label class="checkbox-row span-2">
+              <input type="checkbox" id="criar-mat-faltantes" checked /> Cadastrar automaticamente materiais não encontrados no catálogo
+            </label>
+            <button type="submit" id="btn-submit-import-cotacao" class="btn-primary span-2">
+              🚀 Importar Planilha de Cotação
+            </button>
+          </form>
+          <div id="import-cot-feedback" class="import-feedback hidden"></div>
+        </div>
+
+        <!-- Histórico & Processos -->
+        <div id="cot-mode-historico" class="hidden">
+          <div class="filter-bar compact-2">
+            <input type="text" id="busca-cotacoes" placeholder="🔍 Filtrar processos por código, data ou observação..." />
+            <button type="button" id="btn-atualizar-cotacoes" class="btn-secondary">🔄 Atualizar Lista</button>
+          </div>
+
+          <div class="master-detail">
+            <div id="lista-cotacoes" class="cards-container"></div>
+            <div class="card detail-column" id="detalhe-cotacao-container">
+              <p class="muted-text">Selecione uma cotação na lista para ver os itens lançados.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Placeholder para Anexos -->
       <section id="view-placeholder" class="view">
         <div class="card">
           <h3 id="placeholder-titulo">Módulo em migração</h3>
-          <p class="muted-text">Esta aba será conectada nos próximos passos.</p>
+          <p class="muted-text">Esta aba será conectada no próximo passo.</p>
         </div>
       </section>
     </main>
