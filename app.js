@@ -78,7 +78,7 @@ async function carregarResumoEFiltros() {
 async function carregarMateriais() {
   const buscaInput = document.getElementById("filtro-busca");
   if (buscaInput) {
-    buscaInput.placeholder = "🔍 Buscar por código (dígitos), descrição, DN, fabricante...";
+    buscaInput.placeholder = "🔍 Buscar por código (dígitos), descrição, DN, DE, fabricante...";
   }
 
   const params = new URLSearchParams({
@@ -125,6 +125,7 @@ function renderLista() {
       m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "",
       m.material_fabricacao || "",
       m.dn ? `DN ${m.dn}` : "",
+      m.de ? `DE ${m.de}` : "",
       m.pn || "",
     ].filter(Boolean).join(" • ");
 
@@ -144,10 +145,11 @@ function renderLista() {
 
   tbody.innerHTML = state.items.map((m) => {
     const selected = m.id === state.selectedId ? "selected" : "";
+    const dim = [m.dn ? `DN ${m.dn}` : "", m.de ? `DE ${m.de}` : ""].filter(Boolean).join(" / ");
     return `
       <tr class="${selected}" onclick="selecionarMaterial(${m.id})">
         <td>${m.codigo || "—"}</td>
-        <td>${m.descricao}</td>
+        <td>${m.descricao}${dim ? ` <small class="muted-text">(${dim})</small>` : ""}</td>
         <td>${m.material_fabricacao || "—"}</td>
         <td>${fmtBRL(m.menor_preco)}</td>
         <td>${m.melhor_fornecedor || "—"}</td>
@@ -181,6 +183,7 @@ function renderDetalhe() {
     m.categoria ? `📁 ${m.categoria}` : "",
     m.material_fabricacao ? `🧱 ${m.material_fabricacao}` : "",
     m.dn ? `📏 DN ${m.dn}` : "",
+    m.de ? `⭕ DE ${m.de}` : "",
     m.pn ? `⚙️ ${m.pn}` : "",
     m.tipo_conexao ? `🔗 ${m.tipo_conexao}` : "",
   ].filter(Boolean).map((p) => `<span class="pill">${p}</span>`).join("");
@@ -272,7 +275,19 @@ function preencherSelect(selectId, opcoes, formatFn = (x) => x || "—") {
   el.innerHTML = opcoes.map((op) => `<option value="${op}">${formatFn(op)}</option>`).join("");
 }
 
+function garantirCampoDENoFormNovoMaterial() {
+  const formNovo = document.getElementById("form-novo-material");
+  if (!formNovo || formNovo.querySelector('[name="de"]')) return;
+  const inputDn = formNovo.querySelector('[name="dn"]');
+  if (inputDn && inputDn.closest("label")) {
+    const labelDe = document.createElement("label");
+    labelDe.innerHTML = `DE (Diâm. Externo) <input type="text" name="de" placeholder="Ex: 63, 110..." />`;
+    inputDn.closest("label").insertAdjacentElement("afterend", labelDe);
+  }
+}
+
 async function carregarModuloCadastros() {
+  garantirCampoDENoFormNovoMaterial();
   const meta = await fetch(`${API_URL}/meta-cadastros`).then((r) => r.json());
   cadState.meta = meta;
 
@@ -291,7 +306,10 @@ async function carregarModuloCadastros() {
   preencherSelect("vinc-tipo-select", meta.opcoes.tipos_relacao, (t) => t);
 
   document.getElementById("vinc-mat-select").innerHTML = meta.materiais_resumo
-    .map((m) => `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao} (DN ${m.dn || "—"})</option>`)
+    .map((m) => {
+      const dims = [m.dn ? `DN ${m.dn}` : "", m.de ? `DE ${m.de}` : ""].filter(Boolean).join(" / ");
+      return `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao}${dims ? ` (${dims})` : ""}</option>`;
+    })
     .join("");
 
   document.getElementById("vinc-forn-select").innerHTML = meta.fornecedores_resumo
@@ -326,8 +344,13 @@ async function carregarGestaoMateriais() {
 
   lista.innerHTML = rows.slice(0, 80).map((m) => {
     const sel = m.id === cadState.selectedMatId ? "selected" : "";
-    const meta = [m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "", m.material_fabricacao, m.dn ? `DN ${m.dn}` : "", m.categoria]
-      .filter(Boolean).join(" • ");
+    const meta = [
+      m.codigo ? `<span class="code-tag">#${m.codigo}</span>` : "",
+      m.material_fabricacao,
+      m.dn ? `DN ${m.dn}` : "",
+      m.de ? `DE ${m.de}` : "",
+      m.categoria,
+    ].filter(Boolean).join(" • ");
     return `
       <div class="mat-card ${sel}" onclick="selecionarGestaoMaterial(${m.id})">
         <div class="mat-card-top"><span>${m.descricao}</span><span>${m.status || "Em revisão"}</span></div>
@@ -360,7 +383,8 @@ function renderFormEdicaoMaterial() {
       <label>Subcategoria <input type="text" name="subcategoria" value="${item.subcategoria || ""}" /></label>
       <label>Status <select name="status">${opts(cadState.meta.opcoes.status, item.status)}</select></label>
       <label>Material de fabricação <select name="material_fabricacao">${opts(cadState.meta.opcoes.materiais_fabricacao, item.material_fabricacao)}</select></label>
-      <label>DN <input type="text" name="dn" value="${item.dn || ""}" /></label>
+      <label>DN (Diâm. Nominal) <input type="text" name="dn" value="${item.dn || ""}" /></label>
+      <label>DE (Diâm. Externo) <input type="text" name="de" value="${item.de || ""}" /></label>
       <label>PN <input type="text" name="pn" value="${item.pn || ""}" /></label>
       <label>Tipo de conexão <select name="tipo_conexao">${opts(cadState.meta.opcoes.conexoes, item.tipo_conexao)}</select></label>
       <label>Acionamento <select name="acionamento">${opts(cadState.meta.opcoes.acionamentos, item.acionamento)}</select></label>
@@ -513,7 +537,10 @@ async function carregarModuloCotacoes() {
 
   const selMat = document.getElementById("cot-item-mat");
   selMat.innerHTML = cotState.materiaisResumo
-    .map((m) => `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao}${m.dn ? ` (DN ${m.dn})` : ""}</option>`)
+    .map((m) => {
+      const dims = [m.dn ? `DN ${m.dn}` : "", m.de ? `DE ${m.de}` : ""].filter(Boolean).join(" / ");
+      return `<option value="${m.id}">${m.codigo ? `[#${m.codigo}] ` : ""}${m.descricao}${dims ? ` (${dims})` : ""}</option>`;
+    })
     .join("");
 
   const hoje = new Date().toISOString().slice(0, 10);

@@ -94,6 +94,10 @@ def write(sql: str, params=()):
 
 def init_db():
     if USAR_POSTGRES:
+        try:
+            write("ALTER TABLE materiais ADD COLUMN IF NOT EXISTS de TEXT")
+        except Exception:
+            pass
         return
     conn = db()
     try:
@@ -109,6 +113,7 @@ def init_db():
                     modelo TEXT,
                     codigo_fabricante TEXT,
                     dn TEXT,
+                    de TEXT,
                     pn TEXT,
                     material_fabricacao TEXT,
                     tipo_conexao TEXT,
@@ -167,6 +172,9 @@ def init_db():
                     observacoes TEXT
                 );
             """)
+            cols_existentes = {row[1] for row in conn.execute("PRAGMA table_info(materiais)").fetchall()}
+            if "de" not in cols_existentes:
+                conn.execute("ALTER TABLE materiais ADD COLUMN de TEXT")
     finally:
         _close_db(conn)
 
@@ -270,9 +278,13 @@ STATUS_MAT = ["Em revisão", "Validado", "Inativo"]
 
 def extrair_specs_descricao(descricao: str):
     desc_s = str(descricao).strip()
-    m_dn = re.search(r"DN\s*(\d+(?:\s*x\s*\d+)?)", desc_s, re.IGNORECASE)
+    m_dn = re.search(r"\bDN\s*(\d+(?:\s*x\s*\d+)?)", desc_s, re.IGNORECASE)
     dn_val = m_dn.group(1) if m_dn else ""
-    m_pn = re.search(r"PN\s*(\d+)", desc_s, re.IGNORECASE)
+
+    m_de = re.search(r"(?:\bDE|Ø\s*E?)\s*(\d+(?:\s*x\s*\d+)?)", desc_s, re.IGNORECASE)
+    de_val = m_de.group(1) if m_de else ""
+
+    m_pn = re.search(r"\bPN\s*(\d+)", desc_s, re.IGNORECASE)
     pn_val = f"PN{m_pn.group(1)}" if m_pn else ""
 
     u = desc_s.upper()
@@ -352,7 +364,7 @@ def extrair_specs_descricao(descricao: str):
     else:
         mat_val = ""
 
-    return dn_val, pn_val, mat_val, cat_val
+    return dn_val, de_val, pn_val, mat_val, cat_val
 
 
 def _mapear_sigla_material(sigla_raw) -> str:
@@ -368,7 +380,6 @@ def _mapear_sigla_material(sigla_raw) -> str:
 
 
 def _mesclar_texto_sem_perder(existente_val: str, novo_val: str) -> str:
-    """Mantém o conteúdo existente intacto e só acrescenta informação nova se ainda não constar."""
     base = (existente_val or "").strip()
     add = (novo_val or "").strip()
     if not add:
@@ -386,6 +397,7 @@ def _obter_ou_enriquecer_material(
     categoria: str = "",
     material_fabricacao: str = "",
     dn: str = "",
+    de: str = "",
     pn: str = "",
     descricao_tecnica: str = "",
     criar_se_nao_existir: bool = True,
@@ -393,17 +405,17 @@ def _obter_ou_enriquecer_material(
 ):
     """
     Sempre confere se o material já existe (por código numérico ou descrição).
-    Nunca apaga dados já existentes: apenas preenche campos vazios ou acrescenta
-    informações complementares sem remover o que já estava salvo.
-    Retorna (material_id, acao) onde acao é 'criado', 'atualizado', 'mantido' ou None.
+    Nunca apaga dados já existentes: apenas preenche campos vazios (incluindo DN e DE)
+    ou acrescenta informações complementares sem remover o que já estava salvo.
     """
     cod_limpo = _limpar_codigo_numerico(codigo)
     desc_limpa = (descricao or "").strip()
-    dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_limpa) if desc_limpa else ("", "", "", "")
+    dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_limpa) if desc_limpa else ("", "", "", "", "")
 
     cat_final = (categoria or "").strip() or cat_a
     mat_final = (material_fabricacao or "").strip() or mat_a
     dn_final = (dn or "").strip() or dn_a
+    de_final = (de or "").strip() or de_a
     pn_final = (pn or "").strip() or pn_a
     tec_final = (descricao_tecnica or "").strip()
 
@@ -425,16 +437,16 @@ def _obter_ou_enriquecer_material(
 
     if encontrado is not None:
         mid = int(encontrado["id"])
-        cur_cod = str(encontrado["codigo"] or "").strip()
-        cur_desc = str(encontrado["descricao"] or "").strip()
-        cur_cat = str(encontrado["categoria"] or "").strip()
-        cur_mat = str(encontrado["material_fabricacao"] or "").strip()
-        cur_dn = str(encontrado["dn"] or "").strip()
-        cur_pn = str(encontrado["pn"] or "").strip()
-        cur_tec = str(encontrado["descricao_tecnica"] or "").strip()
+        cur_cod = str(encontrado.get("codigo", "") or "").strip()
+        cur_desc = str(encontrado.get("descricao", "") or "").strip()
+        cur_cat = str(encontrado.get("categoria", "") or "").strip()
+        cur_mat = str(encontrado.get("material_fabricacao", "") or "").strip()
+        cur_dn = str(encontrado.get("dn", "") or "").strip()
+        cur_de = str(encontrado.get("de", "") or "").strip()
+        cur_pn = str(encontrado.get("pn", "") or "").strip()
+        cur_tec = str(encontrado.get("descricao_tecnica", "") or "").strip()
 
         novo_cod = cur_cod or cod_limpo or None
-        # Nunca apaga descrição existente; só adota nova se o banco estiver vazio ou se sobrescrever explícito
         if not cur_desc:
             novo_desc = desc_limpa or cur_desc
         elif sobrescrever_existentes and desc_limpa:
@@ -445,17 +457,18 @@ def _obter_ou_enriquecer_material(
         novo_cat = cur_cat or cat_final
         novo_mat = cur_mat or mat_final
         novo_dn = cur_dn or dn_final
+        novo_de = cur_de or de_final
         novo_pn = cur_pn or pn_final
         novo_tec = _mesclar_texto_sem_perder(cur_tec, tec_final)
 
-        if (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_pn, novo_tec) != (
-            cur_cod or None, cur_desc, cur_cat, cur_mat, cur_dn, cur_pn, cur_tec
+        if (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_de, novo_pn, novo_tec) != (
+            cur_cod or None, cur_desc, cur_cat, cur_mat, cur_dn, cur_de, cur_pn, cur_tec
         ):
             write(
                 """UPDATE materiais
-                   SET codigo=?, descricao=?, categoria=?, material_fabricacao=?, dn=?, pn=?, descricao_tecnica=?
+                   SET codigo=?, descricao=?, categoria=?, material_fabricacao=?, dn=?, de=?, pn=?, descricao_tecnica=?
                    WHERE id=?""",
-                (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_pn, novo_tec, mid),
+                (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_de, novo_pn, novo_tec, mid),
             )
             return mid, "atualizado"
         return mid, "mantido"
@@ -463,7 +476,6 @@ def _obter_ou_enriquecer_material(
     if not criar_se_nao_existir or not desc_limpa:
         return None, None
 
-    # Evita colisão de código único caso já exista
     cod_inserir = cod_limpo or None
     if cod_inserir:
         for _, rm in mats_db.iterrows():
@@ -472,9 +484,9 @@ def _obter_ou_enriquecer_material(
                 break
 
     write(
-        """INSERT INTO materiais(codigo, descricao, categoria, dn, pn, material_fabricacao, descricao_tecnica, status)
-           VALUES(?,?,?,?,?,?,?,'Em revisão')""",
-        (cod_inserir, desc_limpa, cat_final, dn_final, pn_final, mat_final, tec_final),
+        """INSERT INTO materiais(codigo, descricao, categoria, dn, de, pn, material_fabricacao, descricao_tecnica, status)
+           VALUES(?,?,?,?,?,?,?,?,'Em revisão')""",
+        (cod_inserir, desc_limpa, cat_final, dn_final, de_final, pn_final, mat_final, tec_final),
     )
     df_new = read("SELECT id FROM materiais WHERE LOWER(TRIM(descricao))=LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1", (desc_limpa,))
     if df_new.empty:
@@ -520,6 +532,7 @@ class MaterialIn(BaseModel):
     modelo: str = ""
     codigo_fabricante: str = ""
     dn: str = ""
+    de: str = ""
     pn: str = ""
     material_fabricacao: str = ""
     tipo_conexao: str = ""
@@ -620,6 +633,9 @@ def listar_materiais(
     if df_all.empty:
         return {"total": 0, "page": page, "page_size": page_size, "items": []}
 
+    if "de" not in df_all.columns:
+        df_all["de"] = ""
+
     q_limpo = q.strip()
     q_norm = norm(q_limpo)
     q_dig = apenas_digitos(q_limpo)
@@ -628,7 +644,6 @@ def listar_materiais(
         def _match_row(r):
             cod_str = str(r["codigo"] or "")
             cod_dig = apenas_digitos(cod_str)
-            # Se a busca for só dígitos (ou contiver dígitos sem letras de texto), prioriza match numérico exato ou parcial nos dígitos
             if q_dig and re.fullmatch(r"[\d\s\-_.]+", q_limpo):
                 if q_dig == cod_dig or q_dig in cod_dig:
                     return True
@@ -639,6 +654,7 @@ def listar_materiais(
                 str(r["codigo"] or ""),
                 str(r["descricao"] or ""),
                 str(r["dn"] or ""),
+                str(r["de"] or ""),
                 str(r["pn"] or ""),
                 str(r["fabricante"] or ""),
                 str(r["modelo"] or ""),
@@ -677,6 +693,8 @@ def listar_materiais(
         df_all = df_all.sort_values(by=["categoria", "descricao"], ascending=[True, True])
     elif ordem == "dn":
         df_all = df_all.sort_values(by=["dn", "descricao"], ascending=[True, True])
+    elif ordem == "de":
+        df_all = df_all.sort_values(by=["de", "descricao"], ascending=[True, True])
     elif ordem == "recentes":
         df_all = df_all.sort_values(by=["id"], ascending=[False])
 
@@ -771,7 +789,7 @@ def get_meta_cadastros():
                (SELECT COUNT(*) FROM fornecedores) AS tot_f,
                (SELECT COUNT(*) FROM fornecimentos) AS tot_v
     """).iloc[0].to_dict()
-    mats = read("SELECT id, codigo, descricao, dn FROM materiais ORDER BY descricao").fillna("").to_dict(orient="records")
+    mats = read("SELECT id, codigo, descricao, dn, de FROM materiais ORDER BY descricao").fillna("").to_dict(orient="records")
     forns = read("SELECT id, razao_social FROM fornecedores ORDER BY razao_social").fillna("").to_dict(orient="records")
     return {
         "kpis": {k: int(v or 0) for k, v in kpis.items()},
@@ -792,11 +810,13 @@ def get_meta_cadastros():
 @app.get("/api/gestao/materiais")
 def listar_gestao_materiais(q: str = "", status: str = ""):
     df = read("SELECT * FROM materiais ORDER BY id DESC").fillna("")
+    if "de" not in df.columns:
+        df["de"] = ""
     if q.strip():
         t = norm(q)
         td = apenas_digitos(q)
         df = df[df.apply(
-            lambda r: (td and td in apenas_digitos(r["codigo"])) or (t in norm(f"{r['codigo']} {r['descricao']} {r['dn']} {r['material_fabricacao']} {r['categoria']}")),
+            lambda r: (td and td in apenas_digitos(r["codigo"])) or (t in norm(f"{r['codigo']} {r['descricao']} {r['dn']} {r['de']} {r['material_fabricacao']} {r['categoria']}")),
             axis=1,
         )]
     if status:
@@ -810,12 +830,18 @@ def criar_material(body: MaterialIn):
         raise HTTPException(status_code=400, detail="Descrição é obrigatória.")
 
     cod_limpo = _limpar_codigo_numerico(body.codigo)
-    existentes = read("SELECT id, codigo, descricao, fabricante, modelo, dn, pn, status FROM materiais")
-    desc_n, fab_n, mod_n, dn_n = norm(body.descricao), norm(body.fabricante), norm(body.modelo), norm(body.dn)
+    existentes = read("SELECT id, codigo, descricao, fabricante, modelo, dn, de, pn, status FROM materiais").fillna("")
+    desc_n, fab_n, mod_n, dn_n, de_n = norm(body.descricao), norm(body.fabricante), norm(body.modelo), norm(body.dn), norm(body.de)
 
     if not existentes.empty:
         dup_exatos = existentes[existentes.apply(
-            lambda r: bool(norm(r["descricao"]) == desc_n and norm(r["fabricante"]) == fab_n and norm(r["modelo"]) == mod_n and norm(r["dn"]) == dn_n),
+            lambda r: bool(
+                norm(r["descricao"]) == desc_n
+                and norm(r["fabricante"]) == fab_n
+                and norm(r["modelo"]) == mod_n
+                and norm(r["dn"]) == dn_n
+                and norm(r.get("de", "")) == de_n
+            ),
             axis=1,
         )]
         if not dup_exatos.empty:
@@ -825,17 +851,18 @@ def criar_material(body: MaterialIn):
         if not mesma_desc.empty and not body.forcar_similar:
             raise HTTPException(status_code=409, detail="Já existe material com essa descrição. Marque 'forçar cadastro' para confirmar.")
 
-    dn_auto, pn_auto, mat_auto, cat_auto = extrair_specs_descricao(body.descricao.strip())
+    dn_auto, de_auto, pn_auto, mat_auto, cat_auto = extrair_specs_descricao(body.descricao.strip())
     try:
         write(
             """INSERT INTO materiais(codigo,descricao,categoria,subcategoria,fabricante,modelo,
-               codigo_fabricante,dn,pn,material_fabricacao,tipo_conexao,
+               codigo_fabricante,dn,de,pn,material_fabricacao,tipo_conexao,
                acionamento,aplicacao,palavras_chave,descricao_tecnica,status)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 cod_limpo or None, body.descricao.strip(),
                 body.categoria or cat_auto, body.subcategoria.strip(), body.fabricante.strip(),
-                body.modelo.strip(), body.codigo_fabricante.strip(), body.dn.strip() or dn_auto,
+                body.modelo.strip(), body.codigo_fabricante.strip(),
+                body.dn.strip() or dn_auto, body.de.strip() or de_auto,
                 body.pn.strip() or pn_auto, body.material_fabricacao or mat_auto, body.tipo_conexao,
                 body.acionamento, body.aplicacao, body.palavras_chave.strip(), body.descricao_tecnica.strip(),
                 body.status or "Em revisão",
@@ -856,12 +883,12 @@ def atualizar_material(material_id: int, body: MaterialIn):
     try:
         write(
             """UPDATE materiais SET codigo=?, descricao=?, categoria=?, subcategoria=?, fabricante=?, modelo=?,
-               codigo_fabricante=?, dn=?, pn=?, material_fabricacao=?, tipo_conexao=?,
+               codigo_fabricante=?, dn=?, de=?, pn=?, material_fabricacao=?, tipo_conexao=?,
                acionamento=?, aplicacao=?, palavras_chave=?, descricao_tecnica=?, status=? WHERE id=?""",
             (
                 cod_limpo or None, body.descricao.strip(), body.categoria,
                 body.subcategoria.strip(), body.fabricante.strip(), body.modelo.strip(),
-                body.codigo_fabricante.strip(), body.dn.strip(), body.pn.strip(),
+                body.codigo_fabricante.strip(), body.dn.strip(), body.de.strip(), body.pn.strip(),
                 body.material_fabricacao, body.tipo_conexao, body.acionamento, body.aplicacao,
                 body.palavras_chave.strip(), body.descricao_tecnica.strip(), body.status, material_id,
             ),
@@ -885,28 +912,31 @@ def excluir_material(material_id: int):
 @app.post("/api/gestao/materiais/preencher-specs")
 def preencher_specs_pendentes():
     df_pend = read(
-        """SELECT id, descricao, material_fabricacao, categoria, dn, pn
+        """SELECT id, descricao, material_fabricacao, categoria, dn, de, pn
            FROM materiais
            WHERE material_fabricacao IS NULL OR TRIM(material_fabricacao)=''
               OR categoria IS NULL OR TRIM(categoria)=''
               OR dn IS NULL OR TRIM(dn)=''
+              OR de IS NULL OR TRIM(de)=''
               OR pn IS NULL OR TRIM(pn)=''"""
-    )
+    ).fillna("")
     atualizados = 0
     for _, rm in df_pend.iterrows():
-        dn_d, pn_d, mat_d, cat_d = extrair_specs_descricao(rm["descricao"] or "")
+        dn_d, de_d, pn_d, mat_d, cat_d = extrair_specs_descricao(rm["descricao"] or "")
         cur_mat = (rm["material_fabricacao"] or "").strip()
         cur_cat = (rm["categoria"] or "").strip()
         cur_dn = (rm["dn"] or "").strip()
+        cur_de = (rm["de"] or "").strip()
         cur_pn = (rm["pn"] or "").strip()
         novo_mat = cur_mat or mat_d
         novo_cat = cur_cat or cat_d
         novo_dn = cur_dn or dn_d
+        novo_de = cur_de or de_d
         novo_pn = cur_pn or pn_d
-        if (novo_mat, novo_cat, novo_dn, novo_pn) != (cur_mat, cur_cat, cur_dn, cur_pn):
+        if (novo_mat, novo_cat, novo_dn, novo_de, novo_pn) != (cur_mat, cur_cat, cur_dn, cur_de, cur_pn):
             write(
-                "UPDATE materiais SET material_fabricacao=?, categoria=?, dn=?, pn=? WHERE id=?",
-                (novo_mat, novo_cat, novo_dn, novo_pn, int(rm["id"])),
+                "UPDATE materiais SET material_fabricacao=?, categoria=?, dn=?, de=?, pn=? WHERE id=?",
+                (novo_mat, novo_cat, novo_dn, novo_de, novo_pn, int(rm["id"])),
             )
             atualizados += 1
     return {"atualizados": atualizados}
@@ -965,6 +995,8 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
         col_mat = _achar(["Material"])
         col_unid = _achar(["Unidade de medida", "Unidade", "Unid"])
         col_cod = _achar(["Item", "Código", "Codigo", "Cod"])
+        col_dn = _achar(["DN", "Diametro Nominal", "Diâmetro Nominal"])
+        col_de = _achar(["DE", "Diametro Externo", "Diâmetro Externo"])
         if not col_desc:
             raise HTTPException(status_code=400, detail="Coluna 'Descrição' não encontrada.")
 
@@ -976,7 +1008,10 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
             cod_limpo = _limpar_codigo_numerico(r[col_cod] if col_cod and col_cod in df.columns else None)
             sigla_mat = str(r[col_mat]).strip() if (col_mat and pd.notna(r[col_mat])) else ""
             unid_limpa = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid])) else ""
-            dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
+            dn_col_v = str(r[col_dn]).strip() if (col_dn and pd.notna(r[col_dn])) else ""
+            de_col_v = str(r[col_de]).strip() if (col_de and pd.notna(r[col_de])) else ""
+
+            dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
             mat_map = _mapear_sigla_material(sigla_mat) or mat_a
             if sigla_mat.upper() == "SER" and not cat_a:
                 cat_a = "Serviços / Engenharia"
@@ -985,7 +1020,8 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 "descricao": desc_val,
                 "categoria": cat_a,
                 "material_fabricacao": mat_map,
-                "dn": dn_a,
+                "dn": dn_col_v or dn_a,
+                "de": de_col_v or de_a,
                 "pn": pn_a,
                 "descricao_tecnica": f"Unidade base: {unid_limpa}" if unid_limpa else "",
             })
@@ -1016,6 +1052,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 categoria=reg["categoria"],
                 material_fabricacao=reg["material_fabricacao"],
                 dn=reg["dn"],
+                de=reg["de"],
                 pn=reg["pn"],
                 descricao_tecnica=reg["descricao_tecnica"],
                 criar_se_nao_existir=True,
@@ -1246,19 +1283,19 @@ def criar_cotacao_manual(body: CotacaoManualIn):
     for it in body.itens:
         if it.preco_unitario <= 0:
             continue
-        # Confere o item no catálogo e só preenche especificações vazias sem apagar dados existentes
-        df_m = read("SELECT id, codigo, descricao, categoria, material_fabricacao, dn, pn, descricao_tecnica FROM materiais WHERE id=?", (int(it.material_id),))
+        df_m = read("SELECT * FROM materiais WHERE id=?", (int(it.material_id),))
         if df_m.empty:
             continue
         rm = df_m.iloc[0].fillna("")
         mat_id, _ = _obter_ou_enriquecer_material(
-            codigo=str(rm["codigo"]),
-            descricao=str(rm["descricao"]),
-            categoria=str(rm["categoria"]),
-            material_fabricacao=str(rm["material_fabricacao"]),
-            dn=str(rm["dn"]),
-            pn=str(rm["pn"]),
-            descricao_tecnica=_mesclar_texto_sem_perder(str(rm["descricao_tecnica"]), it.observacoes.strip()),
+            codigo=str(rm.get("codigo", "")),
+            descricao=str(rm.get("descricao", "")),
+            categoria=str(rm.get("categoria", "")),
+            material_fabricacao=str(rm.get("material_fabricacao", "")),
+            dn=str(rm.get("dn", "")),
+            de=str(rm.get("de", "")),
+            pn=str(rm.get("pn", "")),
+            descricao_tecnica=_mesclar_texto_sem_perder(str(rm.get("descricao_tecnica", "")), it.observacoes.strip()),
             criar_se_nao_existir=False,
             sobrescrever_existentes=False,
         )
@@ -1342,6 +1379,8 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
 
         col_cod = _achar_col({"codigo", "cod", "item"})
         col_desc = _achar_col({"descricao", "discriminacao", "material", "item descricao", "especificacao"})
+        col_dn = _achar_col({"dn", "diametro nominal"})
+        col_de = _achar_col({"de", "diametro externo"})
         col_qtd = _achar_col({"qtd", "qtde", "quantidade", "quant"})
         col_unid = _achar_col({"unid", "unidade", "und", "unidade de medida"})
         col_forn = _achar_col({"fornecedor", "empresa", "proponente", "razao social"})
@@ -1352,7 +1391,7 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
 
         cols_preco_forn = []
         for c in df.columns:
-            if c in {col_cod, col_desc, col_qtd, col_unid, col_forn, col_preco}:
+            if c in {col_cod, col_desc, col_dn, col_de, col_qtd, col_unid, col_forn, col_preco}:
                 continue
             base_nome = re.sub(r"_\d+$", "", c).strip()
             bn = _norm_sem_acento(base_nome)
@@ -1386,12 +1425,16 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
             if _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "material", "total", "subtotal"):
                 continue
 
+            dn_col_v = str(r[col_dn]).strip() if (col_dn and pd.notna(r[col_dn])) else ""
+            de_col_v = str(r[col_de]).strip() if (col_de and pd.notna(r[col_de])) else ""
             unid_val = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid]) and str(r[col_unid]).strip()) else "un"
             obs_item = f"Unidade: {unid_val} | Processo: {proc_nome}"
 
             mat_id, acao_mat = _obter_ou_enriquecer_material(
                 codigo=cod_limpo,
                 descricao=desc_val,
+                dn=dn_col_v,
+                de=de_col_v,
                 descricao_tecnica=obs_item,
                 criar_se_nao_existir=body.criar_materiais_faltantes,
                 sobrescrever_existentes=False,
