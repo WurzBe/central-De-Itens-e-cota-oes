@@ -3,6 +3,7 @@ import io
 import os
 import re
 import sqlite3
+import traceback
 import unicodedata
 from pathlib import Path
 from typing import List, Optional
@@ -89,6 +90,88 @@ def write(sql: str, params=()):
                 conn.execute(sql_exec, params)
     finally:
         _close_db(conn)
+
+
+def init_db():
+    if USAR_POSTGRES:
+        return
+    conn = db()
+    try:
+        with conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS materiais (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    codigo TEXT UNIQUE,
+                    descricao TEXT NOT NULL,
+                    categoria TEXT,
+                    subcategoria TEXT,
+                    fabricante TEXT,
+                    modelo TEXT,
+                    codigo_fabricante TEXT,
+                    dn TEXT,
+                    pn TEXT,
+                    material_fabricacao TEXT,
+                    tipo_conexao TEXT,
+                    acionamento TEXT,
+                    aplicacao TEXT,
+                    palavras_chave TEXT,
+                    descricao_tecnica TEXT,
+                    status TEXT DEFAULT 'Em revisão'
+                );
+                CREATE TABLE IF NOT EXISTS fornecedores (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    razao_social TEXT NOT NULL,
+                    nome_fantasia TEXT,
+                    cnpj TEXT,
+                    contato TEXT,
+                    email TEXT,
+                    telefone TEXT,
+                    site TEXT,
+                    observacoes TEXT
+                );
+                CREATE TABLE IF NOT EXISTS fornecimentos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    material_id INTEGER NOT NULL,
+                    fornecedor_id INTEGER NOT NULL,
+                    tipo_relacao TEXT,
+                    fabricante_ofertado TEXT,
+                    modelo_ofertado TEXT,
+                    data_interacao TEXT,
+                    observacoes TEXT
+                );
+                CREATE TABLE IF NOT EXISTS cotacoes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    processo TEXT NOT NULL,
+                    data_cotacao TEXT,
+                    observacoes TEXT
+                );
+                CREATE TABLE IF NOT EXISTS cotacao_itens (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cotacao_id INTEGER NOT NULL,
+                    material_id INTEGER NOT NULL,
+                    fornecedor_id INTEGER NOT NULL,
+                    quantidade REAL DEFAULT 1,
+                    unidade TEXT DEFAULT 'un',
+                    preco_unitario REAL NOT NULL,
+                    prazo_entrega TEXT,
+                    observacoes TEXT
+                );
+                CREATE TABLE IF NOT EXISTS anexos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entidade_tipo TEXT,
+                    entidade_id INTEGER,
+                    tipo_documento TEXT,
+                    nome_original TEXT,
+                    caminho_arquivo TEXT,
+                    data_upload TEXT,
+                    observacoes TEXT
+                );
+            """)
+    finally:
+        _close_db(conn)
+
+
+init_db()
 
 
 def norm(texto) -> str:
@@ -659,11 +742,11 @@ def preencher_specs_pendentes():
 
 @app.post("/api/gestao/materiais/importar-base-json")
 def importar_base_itens_json(body: ImportBaseJsonIn):
-    conteudo = _decode_base64_file(body.file_base64)
-    if not conteudo:
-        raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
-
     try:
+        conteudo = _decode_base64_file(body.file_base64)
+        if not conteudo:
+            raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
+
         xl = pd.ExcelFile(io.BytesIO(conteudo))
         aba_alvo = (body.nome_aba or "").strip() or "Base de itens"
         if aba_alvo not in xl.sheet_names:
@@ -676,117 +759,116 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     detail=f"Aba '{aba_alvo}' não encontrada. Abas disponíveis: {', '.join(xl.sheet_names)}",
                 )
         df_raw = xl.parse(sheet_name=aba_alvo, header=None)
+
+        if df_raw.empty:
+            return {"inseridos": 0, "atualizados": 0, "ignorados": 0, "linhas_lidas": 0}
+
+        header_idx = None
+        for idx, row in df_raw.iterrows():
+            vals = {_norm_sem_acento(v) for v in row.tolist() if pd.notna(v)}
+            if (vals & {"descricao", "discriminacao"}) and (vals & {"item", "codigo", "cod"}):
+                header_idx = idx
+                break
+
+        if header_idx is None:
+            raise HTTPException(status_code=400, detail="Cabeçalho ('Descrição' e 'Item' ou 'Código') não encontrado na aba.")
+
+        df = df_raw.iloc[header_idx + 1:].copy()
+        raw_cols = df_raw.iloc[header_idx].tolist()
+        cols_unicas, cont = [], {}
+        for i, c in enumerate(raw_cols):
+            nc = str(c).strip() if pd.notna(c) else f"col_{i}"
+            cont[nc] = cont.get(nc, -1) + 1
+            cols_unicas.append(f"{nc}_{cont[nc]}" if cont[nc] > 0 else nc)
+        df.columns = cols_unicas
+
+        def _achar(candidatos):
+            cands = [_norm_sem_acento(x) for x in candidatos]
+            for c in df.columns:
+                if _norm_sem_acento(c) in cands:
+                    return c
+            return None
+
+        col_desc = _achar(["Descrição", "Descricao", "Discriminação", "Discriminacao"])
+        col_mat = _achar(["Material"])
+        col_unid = _achar(["Unidade de medida", "Unidade", "Unid"])
+        col_cod = _achar(["Item", "Código", "Codigo", "Cod"])
+        if not col_desc:
+            raise HTTPException(status_code=400, detail="Coluna 'Descrição' não encontrada.")
+
+        registros = []
+        for _, r in df.iterrows():
+            desc_val = str(r[col_desc]).strip() if pd.notna(r[col_desc]) else ""
+            if not desc_val or _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "lista base de itens"):
+                continue
+            cod_raw = r[col_cod] if col_cod and col_cod in df.columns else None
+            cod_limpo = ""
+            if pd.notna(cod_raw) and str(cod_raw).strip() != "":
+                try:
+                    f_cod = float(str(cod_raw).strip().replace(",", "."))
+                    cod_limpo = str(int(f_cod)) if f_cod.is_integer() else str(cod_raw).strip()
+                except ValueError:
+                    cod_limpo = str(cod_raw).strip()
+
+            sigla_mat = str(r[col_mat]).strip() if (col_mat and pd.notna(r[col_mat])) else ""
+            unid_limpa = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid])) else ""
+            dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
+            mat_map = _mapear_sigla_material(sigla_mat) or mat_a
+            if sigla_mat.upper() == "SER" and not cat_a:
+                cat_a = "Serviços / Engenharia"
+            registros.append({
+                "codigo": cod_limpo, "descricao": desc_val, "categoria": cat_a,
+                "material_fabricacao": mat_map, "dn": dn_a, "pn": pn_a,
+                "descricao_tecnica": f"Unidade base: {unid_limpa}" if unid_limpa else "",
+            })
+
+        cods_exist = {norm(x) for x in read("SELECT codigo FROM materiais WHERE codigo IS NOT NULL AND TRIM(codigo)<>''")["codigo"].tolist()}
+        for reg in registros:
+            if reg["codigo"]:
+                cods_exist.add(norm(reg["codigo"]))
+        max_num = max([int(x) for x in cods_exist if x.isdigit()], default=0)
+
+        inseridos = atualizados = ignorados = 0
+        for reg in registros:
+            if not reg["codigo"]:
+                while True:
+                    max_num += 1
+                    if norm(str(max_num)) not in cods_exist:
+                        reg["codigo"] = str(max_num)
+                        cods_exist.add(norm(reg["codigo"]))
+                        break
+
+            existente = read("SELECT id FROM materiais WHERE LOWER(TRIM(codigo))=LOWER(TRIM(?))", (reg["codigo"],))
+            if existente.empty:
+                write(
+                    """INSERT INTO materiais(codigo, descricao, categoria, dn, pn, material_fabricacao, descricao_tecnica, status)
+                       VALUES(?,?,?,?,?,?,?,'Em revisão')""",
+                    (reg["codigo"], reg["descricao"], reg["categoria"], reg["dn"], reg["pn"], reg["material_fabricacao"], reg["descricao_tecnica"]),
+                )
+                inseridos += 1
+            elif body.sobrescrever_existentes:
+                mid_ex = int(existente.iloc[0]["id"])
+                write(
+                    """UPDATE materiais
+                       SET descricao=?,
+                           categoria=COALESCE(NULLIF(?,''), categoria),
+                           material_fabricacao=COALESCE(NULLIF(?,''), material_fabricacao),
+                           dn=COALESCE(NULLIF(?,''), dn),
+                           pn=COALESCE(NULLIF(?,''), pn),
+                           descricao_tecnica=COALESCE(NULLIF(?,''), descricao_tecnica)
+                       WHERE id=?""",
+                    (reg["descricao"], reg["categoria"], reg["material_fabricacao"], reg["dn"], reg["pn"], reg["descricao_tecnica"], mid_ex),
+                )
+                atualizados += 1
+            else:
+                ignorados += 1
+
+        return {"inseridos": inseridos, "atualizados": atualizados, "ignorados": ignorados, "linhas_lidas": len(registros)}
     except HTTPException:
         raise
-    except ImportError as exc:
-        raise HTTPException(status_code=500, detail=f"Biblioteca ausente no Python: {exc}. Instale openpyxl.")
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler planilha: {exc}")
-
-    if df_raw.empty:
-        return {"inseridos": 0, "atualizados": 0, "ignorados": 0, "linhas_lidas": 0}
-
-    header_idx = None
-    for idx, row in df_raw.iterrows():
-        vals = {_norm_sem_acento(v) for v in row.tolist() if pd.notna(v)}
-        if (vals & {"descricao", "discriminacao"}) and (vals & {"item", "codigo", "cod"}):
-            header_idx = idx
-            break
-
-    if header_idx is None:
-        raise HTTPException(status_code=400, detail="Cabeçalho ('Descrição' e 'Item' ou 'Código') não encontrado na aba.")
-
-    df = df_raw.iloc[header_idx + 1:].copy()
-    raw_cols = df_raw.iloc[header_idx].tolist()
-    cols_unicas, cont = [], {}
-    for i, c in enumerate(raw_cols):
-        nc = str(c).strip() if pd.notna(c) else f"col_{i}"
-        cont[nc] = cont.get(nc, -1) + 1
-        cols_unicas.append(f"{nc}_{cont[nc]}" if cont[nc] > 0 else nc)
-    df.columns = cols_unicas
-
-    def _achar(candidatos):
-        cands = [_norm_sem_acento(x) for x in candidatos]
-        for c in df.columns:
-            if _norm_sem_acento(c) in cands:
-                return c
-        return None
-
-    col_desc = _achar(["Descrição", "Descricao", "Discriminação", "Discriminacao"])
-    col_mat = _achar(["Material"])
-    col_unid = _achar(["Unidade de medida", "Unidade", "Unid"])
-    col_cod = _achar(["Item", "Código", "Codigo", "Cod"])
-    if not col_desc:
-        raise HTTPException(status_code=400, detail="Coluna 'Descrição' não encontrada.")
-
-    registros = []
-    for _, r in df.iterrows():
-        desc_val = str(r[col_desc]).strip() if pd.notna(r[col_desc]) else ""
-        if not desc_val or _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "lista base de itens"):
-            continue
-        cod_raw = r[col_cod] if col_cod and col_cod in df.columns else None
-        cod_limpo = ""
-        if pd.notna(cod_raw) and str(cod_raw).strip() != "":
-            try:
-                f_cod = float(str(cod_raw).strip().replace(",", "."))
-                cod_limpo = str(int(f_cod)) if f_cod.is_integer() else str(cod_raw).strip()
-            except ValueError:
-                cod_limpo = str(cod_raw).strip()
-
-        sigla_mat = str(r[col_mat]).strip() if (col_mat and pd.notna(r[col_mat])) else ""
-        unid_limpa = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid])) else ""
-        dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
-        mat_map = _mapear_sigla_material(sigla_mat) or mat_a
-        if sigla_mat.upper() == "SER" and not cat_a:
-            cat_a = "Serviços / Engenharia"
-        registros.append({
-            "codigo": cod_limpo, "descricao": desc_val, "categoria": cat_a,
-            "material_fabricacao": mat_map, "dn": dn_a, "pn": pn_a,
-            "descricao_tecnica": f"Unidade base: {unid_limpa}" if unid_limpa else "",
-        })
-
-    cods_exist = {norm(x) for x in read("SELECT codigo FROM materiais WHERE codigo IS NOT NULL AND TRIM(codigo)<>''")["codigo"].tolist()}
-    for reg in registros:
-        if reg["codigo"]:
-            cods_exist.add(norm(reg["codigo"]))
-    max_num = max([int(x) for x in cods_exist if x.isdigit()], default=0)
-
-    inseridos = atualizados = ignorados = 0
-    for reg in registros:
-        if not reg["codigo"]:
-            while True:
-                max_num += 1
-                if norm(str(max_num)) not in cods_exist:
-                    reg["codigo"] = str(max_num)
-                    cods_exist.add(norm(reg["codigo"]))
-                    break
-
-        existente = read("SELECT id FROM materiais WHERE LOWER(TRIM(codigo))=LOWER(TRIM(?))", (reg["codigo"],))
-        if existente.empty:
-            write(
-                """INSERT INTO materiais(codigo, descricao, categoria, dn, pn, material_fabricacao, descricao_tecnica, status)
-                   VALUES(?,?,?,?,?,?,?,'Em revisão')""",
-                (reg["codigo"], reg["descricao"], reg["categoria"], reg["dn"], reg["pn"], reg["material_fabricacao"], reg["descricao_tecnica"]),
-            )
-            inseridos += 1
-        elif body.sobrescrever_existentes:
-            mid_ex = int(existente.iloc[0]["id"])
-            write(
-                """UPDATE materiais
-                   SET descricao=?,
-                       categoria=COALESCE(NULLIF(?,''), categoria),
-                       material_fabricacao=COALESCE(NULLIF(?,''), material_fabricacao),
-                       dn=COALESCE(NULLIF(?,''), dn),
-                       pn=COALESCE(NULLIF(?,''), pn),
-                       descricao_tecnica=COALESCE(NULLIF(?,''), descricao_tecnica)
-                   WHERE id=?""",
-                (reg["descricao"], reg["categoria"], reg["material_fabricacao"], reg["dn"], reg["pn"], reg["descricao_tecnica"], mid_ex),
-            )
-            atualizados += 1
-        else:
-            ignorados += 1
-
-    return {"inseridos": inseridos, "atualizados": atualizados, "ignorados": ignorados, "linhas_lidas": len(registros)}
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Erro interno ao importar Base de itens: {type(exc).__name__}: {exc}")
 
 
 @app.get("/api/gestao/fornecedores")
@@ -1021,15 +1103,15 @@ def criar_cotacao_manual(body: CotacaoManualIn):
 
 @app.post("/api/cotacoes/importar-json")
 def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
-    conteudo = _decode_base64_file(body.file_base64)
-    if not conteudo:
-        raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
-
-    nome_arq = (body.filename or "").lower()
-    data_cot = (body.data_cotacao or "").strip() or pd.Timestamp.today().strftime("%Y-%m-%d")
-    proc_nome = (body.processo or "").strip() or Path(body.filename or "Importacao").stem
-
     try:
+        conteudo = _decode_base64_file(body.file_base64)
+        if not conteudo:
+            raise HTTPException(status_code=400, detail="O arquivo enviado está vazio.")
+
+        nome_arq = (body.filename or "").lower()
+        data_cot = (body.data_cotacao or "").strip() or pd.Timestamp.today().strftime("%Y-%m-%d")
+        proc_nome = (body.processo or "").strip() or Path(body.filename or "Importacao").stem
+
         if nome_arq.endswith(".csv"):
             df_raw = pd.read_csv(io.BytesIO(conteudo), header=None, sep=None, engine="python")
         else:
@@ -1047,171 +1129,169 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                         detail=f"Aba '{aba_alvo}' não encontrada. Abas disponíveis: {', '.join(xl.sheet_names)}",
                     )
             df_raw = xl.parse(sheet_name=aba_alvo, header=None)
-    except HTTPException:
-        raise
-    except ImportError as exc:
-        raise HTTPException(status_code=500, detail=f"Biblioteca ausente: {exc}. Instale openpyxl.")
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler arquivo: {exc}")
 
-    if df_raw.empty:
-        raise HTTPException(status_code=400, detail="A planilha ou aba selecionada está vazia.")
+        if df_raw.empty:
+            raise HTTPException(status_code=400, detail="A planilha ou aba selecionada está vazia.")
 
-    header_idx = 0
-    for idx, row in df_raw.iterrows():
-        vals = {_norm_sem_acento(v) for v in row.tolist() if pd.notna(v)}
-        if vals & {"descricao", "discriminacao", "material", "item", "preco", "valor", "preco unitario", "valor unitario"}:
-            header_idx = idx
-            break
+        header_idx = 0
+        for idx, row in df_raw.iterrows():
+            vals = {_norm_sem_acento(v) for v in row.tolist() if pd.notna(v)}
+            if vals & {"descricao", "discriminacao", "material", "item", "preco", "valor", "preco unitario", "valor unitario"}:
+                header_idx = idx
+                break
 
-    df = df_raw.iloc[header_idx + 1:].copy()
-    raw_cols = df_raw.iloc[header_idx].tolist()
-    cols_unicas, cont = [], {}
-    for i, c in enumerate(raw_cols):
-        nc = str(c).strip() if (pd.notna(c) and str(c).strip() != "") else f"col_{i}"
-        cont[nc] = cont.get(nc, -1) + 1
-        cols_unicas.append(f"{nc}_{cont[nc]}" if cont[nc] > 0 else nc)
-    df.columns = cols_unicas
+        df = df_raw.iloc[header_idx + 1:].copy()
+        raw_cols = df_raw.iloc[header_idx].tolist()
+        cols_unicas, cont = [], {}
+        for i, c in enumerate(raw_cols):
+            nc = str(c).strip() if (pd.notna(c) and str(c).strip() != "") else f"col_{i}"
+            cont[nc] = cont.get(nc, -1) + 1
+            cols_unicas.append(f"{nc}_{cont[nc]}" if cont[nc] > 0 else nc)
+        df.columns = cols_unicas
 
-    def _achar_col(candidatos):
+        def _achar_col(candidatos):
+            for c in df.columns:
+                cn = _norm_sem_acento(re.sub(r"_\d+$", "", c))
+                if cn in candidatos:
+                    return c
+            return None
+
+        col_cod = _achar_col({"codigo", "cod", "cod caj", "caj", "item"})
+        col_desc = _achar_col({"descricao", "discriminacao", "material", "item descricao", "especificacao"})
+        col_qtd = _achar_col({"qtd", "qtde", "quantidade", "quant"})
+        col_unid = _achar_col({"unid", "unidade", "und", "unidade de medida"})
+        col_forn = _achar_col({"fornecedor", "empresa", "proponente", "razao social"})
+        col_preco = _achar_col({"preco", "preco unit", "preco unitario", "valor", "valor unit", "valor unitario", "vl unit", "unit"})
+
+        if not col_desc and not col_cod:
+            raise HTTPException(status_code=400, detail="Não foi encontrada coluna de 'Descrição' ou 'Código/Item' na planilha.")
+
+        cols_preco_forn = []
         for c in df.columns:
-            cn = _norm_sem_acento(re.sub(r"_\d+$", "", c))
-            if cn in candidatos:
-                return c
-        return None
+            if c in {col_cod, col_desc, col_qtd, col_unid, col_forn, col_preco}:
+                continue
+            base_nome = re.sub(r"_\d+$", "", c).strip()
+            bn = _norm_sem_acento(base_nome)
+            if not base_nome or bn.startswith("col_") or bn in {"prazo", "obs", "observacao", "observacoes", "total", "subtotal", "marca", "fabricante"}:
+                continue
+            amostra = df[c].dropna().head(15)
+            precos_validos = [_parse_preco(v) for v in amostra]
+            if sum(1 for x in precos_validos if x is not None) >= 1:
+                cols_preco_forn.append((c, base_nome))
 
-    col_cod = _achar_col({"codigo", "cod", "cod caj", "caj", "item"})
-    col_desc = _achar_col({"descricao", "discriminacao", "material", "item descricao", "especificacao"})
-    col_qtd = _achar_col({"qtd", "qtde", "quantidade", "quant"})
-    col_unid = _achar_col({"unid", "unidade", "und", "unidade de medida"})
-    col_forn = _achar_col({"fornecedor", "empresa", "proponente", "razao social"})
-    col_preco = _achar_col({"preco", "preco unit", "preco unitario", "valor", "valor unit", "valor unitario", "vl unit", "unit"})
+        mats_db = read("SELECT id, codigo, descricao FROM materiais").fillna("")
+        by_cod = {}
+        by_desc = {}
+        for _, rm in mats_db.iterrows():
+            if str(rm["codigo"]).strip():
+                by_cod[norm(rm["codigo"])] = int(rm["id"])
+            by_desc[norm(rm["descricao"])] = int(rm["id"])
 
-    if not col_desc and not col_cod:
-        raise HTTPException(status_code=400, detail="Não foi encontrada coluna de 'Descrição' ou 'Código/Item' na planilha.")
+        write(
+            "INSERT INTO cotacoes(processo, data_cotacao, observacoes) VALUES(?,?,?)",
+            (proc_nome, data_cot, f"Importado de {body.filename or 'planilha'}"),
+        )
+        df_cot = read(
+            "SELECT id FROM cotacoes WHERE processo=? AND data_cotacao=? ORDER BY id DESC LIMIT 1",
+            (proc_nome, data_cot),
+        )
+        cot_id = int(df_cot.iloc[0]["id"])
 
-    cols_preco_forn = []
-    for c in df.columns:
-        if c in {col_cod, col_desc, col_qtd, col_unid, col_forn, col_preco}:
-            continue
-        base_nome = re.sub(r"_\d+$", "", c).strip()
-        bn = _norm_sem_acento(base_nome)
-        if not base_nome or bn.startswith("col_") or bn in {"prazo", "obs", "observacao", "observacoes", "total", "subtotal", "marca", "fabricante"}:
-            continue
-        amostra = df[c].dropna().head(15)
-        precos_validos = [_parse_preco(v) for v in amostra]
-        if sum(1 for x in precos_validos if x is not None) >= 1:
-            cols_preco_forn.append((c, base_nome))
+        itens_criados = 0
+        materiais_criados = 0
+        linhas_ignoradas = 0
 
-    mats_db = read("SELECT id, codigo, descricao FROM materiais").fillna("")
-    by_cod = {}
-    by_desc = {}
-    for _, rm in mats_db.iterrows():
-        if str(rm["codigo"]).strip():
-            by_cod[norm(rm["codigo"])] = int(rm["id"])
-        by_desc[norm(rm["descricao"])] = int(rm["id"])
+        for _, r in df.iterrows():
+            desc_val = str(r[col_desc]).strip() if (col_desc and pd.notna(r[col_desc])) else ""
+            cod_val = str(r[col_cod]).strip() if (col_cod and pd.notna(r[col_cod])) else ""
+            if not desc_val and not cod_val:
+                continue
+            if _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "material", "total", "subtotal"):
+                continue
 
-    write(
-        "INSERT INTO cotacoes(processo, data_cotacao, observacoes) VALUES(?,?,?)",
-        (proc_nome, data_cot, f"Importado de {body.filename or 'planilha'}"),
-    )
-    df_cot = read(
-        "SELECT id FROM cotacoes WHERE processo=? AND data_cotacao=? ORDER BY id DESC LIMIT 1",
-        (proc_nome, data_cot),
-    )
-    cot_id = int(df_cot.iloc[0]["id"])
+            mat_id = by_cod.get(norm(cod_val)) if cod_val else None
+            if not mat_id and desc_val:
+                mat_id = by_desc.get(norm(desc_val))
 
-    itens_criados = 0
-    materiais_criados = 0
-    linhas_ignoradas = 0
+            if not mat_id:
+                if body.criar_materiais_faltantes and desc_val:
+                    dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
+                    cod_inserir = cod_val or None
+                    if cod_inserir and norm(cod_inserir) in by_cod:
+                        cod_inserir = None
+                    write(
+                        """INSERT INTO materiais(codigo, descricao, categoria, dn, pn, material_fabricacao, status)
+                           VALUES(?,?,?,?,?,?,'Em revisão')""",
+                        (cod_inserir, desc_val, cat_a, dn_a, pn_a, mat_a),
+                    )
+                    df_m_new = read("SELECT id FROM materiais WHERE LOWER(TRIM(descricao))=LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1", (desc_val,))
+                    if not df_m_new.empty:
+                        mat_id = int(df_m_new.iloc[0]["id"])
+                        by_desc[norm(desc_val)] = mat_id
+                        if cod_inserir:
+                            by_cod[norm(cod_inserir)] = mat_id
+                        materiais_criados += 1
+                else:
+                    linhas_ignoradas += 1
+                    continue
 
-    for _, r in df.iterrows():
-        desc_val = str(r[col_desc]).strip() if (col_desc and pd.notna(r[col_desc])) else ""
-        cod_val = str(r[col_cod]).strip() if (col_cod and pd.notna(r[col_cod])) else ""
-        if not desc_val and not cod_val:
-            continue
-        if _norm_sem_acento(desc_val) in ("descricao", "discriminacao", "material", "total", "subtotal"):
-            continue
+            qtd_val = 1.0
+            if col_qtd and pd.notna(r[col_qtd]):
+                q_num = _parse_preco(r[col_qtd])
+                if q_num and q_num > 0:
+                    qtd_val = q_num
 
-        mat_id = by_cod.get(norm(cod_val)) if cod_val else None
-        if not mat_id and desc_val:
-            mat_id = by_desc.get(norm(desc_val))
+            unid_val = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid]) and str(r[col_unid]).strip()) else "un"
 
-        if not mat_id:
-            if body.criar_materiais_faltantes and desc_val:
-                dn_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
-                cod_inserir = cod_val or None
-                if cod_inserir and norm(cod_inserir) in by_cod:
-                    cod_inserir = None
-                write(
-                    """INSERT INTO materiais(codigo, descricao, categoria, dn, pn, material_fabricacao, status)
-                       VALUES(?,?,?,?,?,?,'Em revisão')""",
-                    (cod_inserir, desc_val, cat_a, dn_a, pn_a, mat_a),
-                )
-                df_m_new = read("SELECT id FROM materiais WHERE LOWER(TRIM(descricao))=LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1", (desc_val,))
-                if not df_m_new.empty:
-                    mat_id = int(df_m_new.iloc[0]["id"])
-                    by_desc[norm(desc_val)] = mat_id
-                    if cod_inserir:
-                        by_cod[norm(cod_inserir)] = mat_id
-                    materiais_criados += 1
+            pares_forn_preco = []
+            if cols_preco_forn:
+                for c_nome, nome_forn in cols_preco_forn:
+                    pr = _parse_preco(r[c_nome])
+                    if pr is not None:
+                        pares_forn_preco.append((nome_forn, pr))
             else:
+                pr_dir = _parse_preco(r[col_preco]) if (col_preco and pd.notna(r[col_preco])) else None
+                nome_f_dir = str(r[col_forn]).strip() if (col_forn and pd.notna(r[col_forn])) else ""
+                if not nome_f_dir:
+                    nome_f_dir = body.fornecedor_padrao.strip()
+                if pr_dir is not None and nome_f_dir:
+                    pares_forn_preco.append((nome_f_dir, pr_dir))
+
+            if not pares_forn_preco:
                 linhas_ignoradas += 1
                 continue
 
-        qtd_val = 1.0
-        if col_qtd and pd.notna(r[col_qtd]):
-            q_num = _parse_preco(r[col_qtd])
-            if q_num and q_num > 0:
-                qtd_val = q_num
+            for nome_f, preco_u in pares_forn_preco:
+                fid = _obter_ou_criar_fornecedor(nome_f)
+                write(
+                    """INSERT INTO cotacao_itens(cotacao_id, material_id, fornecedor_id, quantidade, unidade, preco_unitario, prazo_entrega, observacoes)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (cot_id, mat_id, fid, qtd_val, unid_val, preco_u, "", f"Importado: {body.filename or 'planilha'}"),
+                )
+                _registrar_vinculo_cotacao(mat_id, fid, data_cot)
+                itens_criados += 1
 
-        unid_val = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid]) and str(r[col_unid]).strip()) else "un"
-
-        pares_forn_preco = []
-        if cols_preco_forn:
-            for c_nome, nome_forn in cols_preco_forn:
-                pr = _parse_preco(r[c_nome])
-                if pr is not None:
-                    pares_forn_preco.append((nome_forn, pr))
-        else:
-            pr_dir = _parse_preco(r[col_preco]) if (col_preco and pd.notna(r[col_preco])) else None
-            nome_f_dir = str(r[col_forn]).strip() if (col_forn and pd.notna(r[col_forn])) else ""
-            if not nome_f_dir:
-                nome_f_dir = body.fornecedor_padrao.strip()
-            if pr_dir is not None and nome_f_dir:
-                pares_forn_preco.append((nome_f_dir, pr_dir))
-
-        if not pares_forn_preco:
-            linhas_ignoradas += 1
-            continue
-
-        for nome_f, preco_u in pares_forn_preco:
-            fid = _obter_ou_criar_fornecedor(nome_f)
-            write(
-                """INSERT INTO cotacao_itens(cotacao_id, material_id, fornecedor_id, quantidade, unidade, preco_unitario, prazo_entrega, observacoes)
-                   VALUES(?,?,?,?,?,?,?,?)""",
-                (cot_id, mat_id, fid, qtd_val, unid_val, preco_u, "", f"Importado: {body.filename or 'planilha'}"),
+        if itens_criados == 0:
+            write("DELETE FROM cotacoes WHERE id=?", (cot_id,))
+            raise HTTPException(
+                status_code=400,
+                detail="Nenhum preço válido foi encontrado na planilha (verifique colunas de preço ou fornecedor).",
             )
-            _registrar_vinculo_cotacao(mat_id, fid, data_cot)
-            itens_criados += 1
 
-    if itens_criados == 0:
-        write("DELETE FROM cotacoes WHERE id=?", (cot_id,))
-        raise HTTPException(
-            status_code=400,
-            detail="Nenhum preço válido foi encontrado na planilha (verifique colunas de preço ou fornecedor).",
-        )
-
-    return {
-        "ok": True,
-        "cotacao_id": cot_id,
-        "processo": proc_nome,
-        "itens_inseridos": itens_criados,
-        "materiais_criados": materiais_criados,
-        "linhas_ignoradas": linhas_ignoradas,
-    }
+        return {
+            "ok": True,
+            "cotacao_id": cot_id,
+            "processo": proc_nome,
+            "itens_inseridos": itens_criados,
+            "materiais_criados": materiais_criados,
+            "linhas_ignoradas": linhas_ignoradas,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Erro interno ao importar cotação: {type(exc).__name__}: {exc}")
 
 
-# Serve o frontend estático direto na porta 8000 (ex: http://127.0.0.1:8000/index.html)
 if (BASE_DIR / "index.html").exists():
     app.mount("/", StaticFiles(directory=str(BASE_DIR), html=True), name="static")
