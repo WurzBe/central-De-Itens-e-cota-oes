@@ -24,8 +24,7 @@ except ImportError:
     ThreadedConnectionPool = None
 
 try:
-    pypdf = __import__("pypdf")
-    PdfReader = getattr(pypdf, "PdfReader", None)
+    from pypdf import PdfReader
 except ImportError:
     PdfReader = None
 
@@ -109,6 +108,10 @@ def init_db():
             write("ALTER TABLE materiais ADD COLUMN IF NOT EXISTS de TEXT")
         except Exception:
             pass
+        try:
+            write("ALTER TABLE materiais ADD COLUMN IF NOT EXISTS aplicacao TEXT")
+        except Exception:
+            pass
         return
     conn = db()
     try:
@@ -186,6 +189,8 @@ def init_db():
             cols_existentes = {row[1] for row in conn.execute("PRAGMA table_info(materiais)").fetchall()}
             if "de" not in cols_existentes:
                 conn.execute("ALTER TABLE materiais ADD COLUMN de TEXT")
+            if "aplicacao" not in cols_existentes:
+                conn.execute("ALTER TABLE materiais ADD COLUMN aplicacao TEXT")
     finally:
         _close_db(conn)
 
@@ -214,7 +219,7 @@ def apenas_digitos(texto) -> str:
 
 
 def _limpar_codigo_numerico(raw_val) -> str:
-    if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+    if raw_val is None or (isinstance(texto := raw_val, float) and pd.isna(texto)):
         return ""
     s = str(raw_val).strip()
     if not s:
@@ -394,7 +399,26 @@ def extrair_specs_descricao(descricao: str):
     else:
         mat_val = ""
 
-    return dn_val, de_val, pn_val, mat_val, cat_val
+    aplic_val = ""
+    pn_num = int(m_pn.group(1)) if m_pn else 0
+
+    if re.search(
+        r"\b(ESGOTO|COLETOR|INTERCEPTOR|EMISS[ÁA]RIO|FOSSA|CAIXA DE GORDURA|CAIXA SIFONADA|RALO SIFONADO|PO[ÇC]O DE VISITA|POCO DE VISITA|PV\b|TIL\b|OCRE|SN\s*[248]|S[ÉE]RIE NORMAL|SERIE NORMAL|NBR\s*7362|NBR\s*5688|TRITURADORA)\b",
+        u,
+    ):
+        aplic_val = "Esgoto"
+    elif re.search(
+        r"\b(DRENAGEM|[ÁA]GUAS PLUVIAIS|AGUAS PLUVIAIS|PLUVIAL|GALERIA|BOCA DE LOBO|GRELHA|PA-?[123]|NBR\s*8890)\b",
+        u,
+    ):
+        aplic_val = "Drenagem"
+    elif re.search(
+        r"\b([ÁA]GUA POT[ÁA]VEL|AGUA POTAVEL|[ÁA]GUA FRIA|AGUA FRIA|ADUTORA|RAMAL PREDIAL|CAVALETE|HIDR[ÔO]METRO|HIDROMETRO|MACROMEDIDOR|VENTOSA|HIDRANTE|DEFOFO|PBA|MPVC|PVC[- ]?O|PVC AZUL|PEAD AZUL|SOLD[ÁA]VEL|SOLDAVEL|NBR\s*5647|NBR\s*5648|NBR\s*7665|NBR\s*15561|NBR\s*15750|CLASSE\s*(12|15|20))\b",
+        u,
+    ) or mat_val in ("PPR", "CPVC") or pn_num >= 10:
+        aplic_val = "Água potável"
+
+    return dn_val, de_val, pn_val, mat_val, cat_val, aplic_val
 
 
 def _mapear_sigla_material(sigla_raw) -> str:
@@ -598,19 +622,21 @@ def _obter_ou_enriquecer_material(
     dn: str = "",
     de: str = "",
     pn: str = "",
+    aplicacao: str = "",
     descricao_tecnica: str = "",
     criar_se_nao_existir: bool = True,
     sobrescrever_existentes: bool = False,
 ):
     cod_limpo = _limpar_codigo_numerico(codigo)
     desc_limpa = (descricao or "").strip()
-    dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_limpa) if desc_limpa else ("", "", "", "", "")
+    dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_limpa) if desc_limpa else ("", "", "", "", "", "")
 
     cat_final = (categoria or "").strip() or cat_a
     mat_final = (material_fabricacao or "").strip() or mat_a
     dn_final = (dn or "").strip() or dn_a
     de_final = (de or "").strip() or de_a
     pn_final = (pn or "").strip() or pn_a
+    aplic_final = (aplicacao or "").strip() or aplic_a
     tec_final = (descricao_tecnica or "").strip()
 
     mats_db = read("SELECT * FROM materiais").fillna("")
@@ -638,6 +664,7 @@ def _obter_ou_enriquecer_material(
         cur_dn = str(encontrado.get("dn", "") or "").strip()
         cur_de = str(encontrado.get("de", "") or "").strip()
         cur_pn = str(encontrado.get("pn", "") or "").strip()
+        cur_aplic = str(encontrado.get("aplicacao", "") or "").strip()
         cur_tec = str(encontrado.get("descricao_tecnica", "") or "").strip()
 
         novo_cod = cur_cod or cod_limpo or None
@@ -653,16 +680,17 @@ def _obter_ou_enriquecer_material(
         novo_dn = cur_dn or dn_final
         novo_de = cur_de or de_final
         novo_pn = cur_pn or pn_final
+        novo_aplic = cur_aplic or aplic_final
         novo_tec = _mesclar_texto_sem_perder(cur_tec, tec_final)
 
-        if (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_de, novo_pn, novo_tec) != (
-            cur_cod or None, cur_desc, cur_cat, cur_mat, cur_dn, cur_de, cur_pn, cur_tec
+        if (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_de, novo_pn, novo_aplic, novo_tec) != (
+            cur_cod or None, cur_desc, cur_cat, cur_mat, cur_dn, cur_de, cur_pn, cur_aplic, cur_tec
         ):
             write(
                 """UPDATE materiais
-                   SET codigo=?, descricao=?, categoria=?, material_fabricacao=?, dn=?, de=?, pn=?, descricao_tecnica=?
+                   SET codigo=?, descricao=?, categoria=?, material_fabricacao=?, dn=?, de=?, pn=?, aplicacao=?, descricao_tecnica=?
                    WHERE id=?""",
-                (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_de, novo_pn, novo_tec, mid),
+                (novo_cod, novo_desc, novo_cat, novo_mat, novo_dn, novo_de, novo_pn, novo_aplic, novo_tec, mid),
             )
             return mid, "atualizado"
         return mid, "mantido"
@@ -678,9 +706,9 @@ def _obter_ou_enriquecer_material(
                 break
 
     write(
-        """INSERT INTO materiais(codigo, descricao, categoria, dn, de, pn, material_fabricacao, descricao_tecnica, status)
-           VALUES(?,?,?,?,?,?,?,?,'Em revisão')""",
-        (cod_inserir, desc_limpa, cat_final, dn_final, de_final, pn_final, mat_final, tec_final),
+        """INSERT INTO materiais(codigo, descricao, categoria, dn, de, pn, material_fabricacao, aplicacao, descricao_tecnica, status)
+           VALUES(?,?,?,?,?,?,?,?,?,'Em revisão')""",
+        (cod_inserir, desc_limpa, cat_final, dn_final, de_final, pn_final, mat_final, aplic_final, tec_final),
     )
     df_new = read("SELECT id FROM materiais WHERE LOWER(TRIM(descricao))=LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1", (desc_limpa,))
     if df_new.empty:
@@ -826,7 +854,8 @@ def get_resumo():
 def get_filtros():
     cats = read("SELECT DISTINCT categoria FROM materiais WHERE categoria IS NOT NULL AND TRIM(categoria)<>'' ORDER BY categoria")["categoria"].tolist()
     mats = read("SELECT DISTINCT material_fabricacao FROM materiais WHERE material_fabricacao IS NOT NULL AND TRIM(material_fabricacao)<>'' ORDER BY material_fabricacao")["material_fabricacao"].tolist()
-    return {"categorias": cats, "materiais_fabricacao": mats}
+    aplics = read("SELECT DISTINCT aplicacao FROM materiais WHERE aplicacao IS NOT NULL AND TRIM(aplicacao)<>'' ORDER BY aplicacao")["aplicacao"].tolist()
+    return {"categorias": cats, "materiais_fabricacao": mats, "aplicacoes": aplics}
 
 
 @app.get("/api/materiais")
@@ -834,6 +863,7 @@ def listar_materiais(
     q: str = "",
     categoria: str = "",
     material_fab: str = "",
+    aplicacao: str = "",
     status: str = "",
     ordem: str = "codigo",
     page: int = 1,
@@ -845,6 +875,8 @@ def listar_materiais(
 
     if "de" not in df_all.columns:
         df_all["de"] = ""
+    if "aplicacao" not in df_all.columns:
+        df_all["aplicacao"] = ""
 
     q_limpo = q.strip()
     q_norm = norm(q_limpo)
@@ -866,6 +898,7 @@ def listar_materiais(
                 str(r["dn"] or ""),
                 str(r["de"] or ""),
                 str(r["pn"] or ""),
+                str(r["aplicacao"] or ""),
                 str(r["fabricante"] or ""),
                 str(r["modelo"] or ""),
                 str(r["palavras_chave"] or ""),
@@ -879,6 +912,8 @@ def listar_materiais(
         df_all = df_all[df_all["categoria"] == categoria]
     if material_fab:
         df_all = df_all[df_all["material_fabricacao"] == material_fab]
+    if aplicacao:
+        df_all = df_all[df_all["aplicacao"] == aplicacao]
     if status:
         df_all = df_all[df_all["status"] == status]
 
@@ -950,6 +985,108 @@ def listar_materiais(
         items.append(item)
 
     return {"total": total, "page": page, "page_size": page_size, "items": items}
+
+
+@app.get("/api/materiais/por-material-fabricacao")
+def listar_por_material_fabricacao(q: str = "", material_fab: str = ""):
+    df_m = read("SELECT * FROM materiais").fillna("")
+    if df_m.empty:
+        return {"grupos": []}
+
+    if "aplicacao" not in df_m.columns:
+        df_m["aplicacao"] = ""
+
+    if q.strip():
+        qn = norm(q)
+        df_m = df_m[df_m.apply(
+            lambda r: qn in norm(f"{r['codigo']} {r['descricao']} {r['material_fabricacao']} {r['aplicacao']} {r['dn']} {r['de']} {r['categoria']}"),
+            axis=1,
+        )]
+
+    if material_fab.strip():
+        mfn = norm(material_fab)
+        df_m = df_m[df_m.apply(lambda r: norm(r["material_fabricacao"]) == mfn, axis=1)]
+
+    df_f = read("SELECT id, razao_social, nome_fantasia, telefone, email, contato FROM fornecedores").fillna("")
+    forn_map = {
+        int(r["id"]): {
+            "id": int(r["id"]),
+            "nome": str(r["razao_social"]).strip(),
+            "nome_fantasia": str(r["nome_fantasia"]).strip(),
+            "telefone": str(r["telefone"]).strip(),
+            "email": str(r["email"]).strip(),
+            "contato": str(r["contato"]).strip(),
+        }
+        for _, r in df_f.iterrows()
+    }
+
+    df_v = read("SELECT material_id, fornecedor_id, tipo_relacao, fabricante_ofertado FROM fornecimentos").fillna("")
+    df_ci = read("SELECT material_id, fornecedor_id, preco_unitario FROM cotacao_itens").fillna("")
+
+    mat_forns = {}
+    for _, r in df_v.iterrows():
+        mid = int(r["material_id"])
+        fid = int(r["fornecedor_id"])
+        if fid not in forn_map:
+            continue
+        mat_forns.setdefault(mid, {})
+        if fid not in mat_forns[mid]:
+            mat_forns[mid][fid] = {
+                **forn_map[fid],
+                "origem": str(r["tipo_relacao"] or "Fornece"),
+                "fabricante": str(r["fabricante_ofertado"] or ""),
+            }
+
+    for _, r in df_ci.iterrows():
+        mid = int(r["material_id"])
+        fid = int(r["fornecedor_id"])
+        if fid not in forn_map:
+            continue
+        mat_forns.setdefault(mid, {})
+        if fid not in mat_forns[mid]:
+            mat_forns[mid][fid] = {
+                **forn_map[fid],
+                "origem": "Cotou",
+                "fabricante": "",
+            }
+
+    grupos_dict = {}
+    for _, rm in df_m.iterrows():
+        mid = int(rm["id"])
+        mat_nome = str(rm["material_fabricacao"] or "").strip() or "Não especificado"
+        grupos_dict.setdefault(mat_nome, {
+            "material_fabricacao": mat_nome,
+            "qtd_itens": 0,
+            "itens": [],
+            "fornecedores_map": {},
+        })
+        grp = grupos_dict[mat_nome]
+        grp["qtd_itens"] += 1
+        grp["itens"].append({
+            "id": mid,
+            "codigo": str(rm["codigo"] or ""),
+            "descricao": str(rm["descricao"] or ""),
+            "aplicacao": str(rm.get("aplicacao", "") or ""),
+            "dn": str(rm["dn"] or ""),
+            "de": str(rm["de"] or ""),
+            "status": str(rm["status"] or ""),
+        })
+        for fid, fdata in mat_forns.get(mid, {}).items():
+            grp["fornecedores_map"][fid] = fdata
+
+    grupos_lista = []
+    for nome_mat in sorted(grupos_dict.keys(), key=lambda s: (s == "Não especificado", s.lower())):
+        g = grupos_dict[nome_mat]
+        forns_ord = sorted(g["fornecedores_map"].values(), key=lambda x: x["nome"].lower())
+        grupos_lista.append({
+            "material_fabricacao": nome_mat,
+            "qtd_itens": g["qtd_itens"],
+            "qtd_fornecedores": len(forns_ord),
+            "fornecedores": forns_ord,
+            "itens": g["itens"],
+        })
+
+    return {"grupos": grupos_lista}
 
 
 @app.get("/api/materiais/{material_id}")
@@ -1059,11 +1196,13 @@ def listar_gestao_materiais(q: str = "", status: str = ""):
     df = read("SELECT * FROM materiais ORDER BY id DESC").fillna("")
     if "de" not in df.columns:
         df["de"] = ""
+    if "aplicacao" not in df.columns:
+        df["aplicacao"] = ""
     if q.strip():
         t = norm(q)
         td = apenas_digitos(q)
         df = df[df.apply(
-            lambda r: (td and td in apenas_digitos(r["codigo"])) or (t in norm(f"{r['codigo']} {r['descricao']} {r['dn']} {r['de']} {r['material_fabricacao']} {r['categoria']}")),
+            lambda r: (td and td in apenas_digitos(r["codigo"])) or (t in norm(f"{r['codigo']} {r['descricao']} {r['dn']} {r['de']} {r['material_fabricacao']} {r['aplicacao']} {r['categoria']}")),
             axis=1,
         )]
     if status:
@@ -1098,7 +1237,7 @@ def criar_material(body: MaterialIn):
         if not mesma_desc.empty and not body.forcar_similar:
             raise HTTPException(status_code=409, detail="Já existe material com essa descrição. Marque 'forçar cadastro' para confirmar.")
 
-    dn_auto, de_auto, pn_auto, mat_auto, cat_auto = extrair_specs_descricao(body.descricao.strip())
+    dn_auto, de_auto, pn_auto, mat_auto, cat_auto, aplic_auto = extrair_specs_descricao(body.descricao.strip())
     try:
         write(
             """INSERT INTO materiais(codigo,descricao,categoria,subcategoria,fabricante,modelo,
@@ -1111,7 +1250,7 @@ def criar_material(body: MaterialIn):
                 body.modelo.strip(), body.codigo_fabricante.strip(),
                 body.dn.strip() or dn_auto, body.de.strip() or de_auto,
                 body.pn.strip() or pn_auto, body.material_fabricacao or mat_auto, body.tipo_conexao,
-                body.acionamento, body.aplicacao, body.palavras_chave.strip(), body.descricao_tecnica.strip(),
+                body.acionamento, body.aplicacao or aplic_auto, body.palavras_chave.strip(), body.descricao_tecnica.strip(),
                 body.status or "Em revisão",
             ),
         )
@@ -1159,31 +1298,34 @@ def excluir_material(material_id: int):
 @app.post("/api/gestao/materiais/preencher-specs")
 def preencher_specs_pendentes():
     df_pend = read(
-        """SELECT id, descricao, material_fabricacao, categoria, dn, de, pn
+        """SELECT id, descricao, material_fabricacao, categoria, dn, de, pn, aplicacao
            FROM materiais
            WHERE material_fabricacao IS NULL OR TRIM(material_fabricacao)=''
               OR categoria IS NULL OR TRIM(categoria)=''
               OR dn IS NULL OR TRIM(dn)=''
               OR de IS NULL OR TRIM(de)=''
-              OR pn IS NULL OR TRIM(pn)=''"""
+              OR pn IS NULL OR TRIM(pn)=''
+              OR aplicacao IS NULL OR TRIM(aplicacao)=''"""
     ).fillna("")
     atualizados = 0
     for _, rm in df_pend.iterrows():
-        dn_d, de_d, pn_d, mat_d, cat_d = extrair_specs_descricao(rm["descricao"] or "")
+        dn_d, de_d, pn_d, mat_d, cat_d, aplic_d = extrair_specs_descricao(rm["descricao"] or "")
         cur_mat = (rm["material_fabricacao"] or "").strip()
         cur_cat = (rm["categoria"] or "").strip()
         cur_dn = (rm["dn"] or "").strip()
         cur_de = (rm["de"] or "").strip()
         cur_pn = (rm["pn"] or "").strip()
+        cur_aplic = (rm.get("aplicacao", "") or "").strip()
         novo_mat = cur_mat or mat_d
         novo_cat = cur_cat or cat_d
         novo_dn = cur_dn or dn_d
         novo_de = cur_de or de_d
         novo_pn = cur_pn or pn_d
-        if (novo_mat, novo_cat, novo_dn, novo_de, novo_pn) != (cur_mat, cur_cat, cur_dn, cur_de, cur_pn):
+        novo_aplic = cur_aplic or aplic_d
+        if (novo_mat, novo_cat, novo_dn, novo_de, novo_pn, novo_aplic) != (cur_mat, cur_cat, cur_dn, cur_de, cur_pn, cur_aplic):
             write(
-                "UPDATE materiais SET material_fabricacao=?, categoria=?, dn=?, de=?, pn=? WHERE id=?",
-                (novo_mat, novo_cat, novo_dn, novo_de, novo_pn, int(rm["id"])),
+                "UPDATE materiais SET material_fabricacao=?, categoria=?, dn=?, de=?, pn=?, aplicacao=? WHERE id=?",
+                (novo_mat, novo_cat, novo_dn, novo_de, novo_pn, novo_aplic, int(rm["id"])),
             )
             atualizados += 1
     return {"atualizados": atualizados}
@@ -1209,7 +1351,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 if not desc_val:
                     continue
                 cod_limpo = _limpar_codigo_numerico(obj.get("codigo") or obj.get("item") or "")
-                dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val)
                 registros.append({
                     "codigo": cod_limpo,
                     "descricao": desc_val,
@@ -1218,11 +1360,12 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     "dn": str(obj.get("dn") or "").strip() or dn_a,
                     "de": str(obj.get("de") or "").strip() or de_a,
                     "pn": str(obj.get("pn") or "").strip() or pn_a,
+                    "aplicacao": str(obj.get("aplicacao") or "").strip() or aplic_a,
                     "descricao_tecnica": str(obj.get("descricao_tecnica") or obj.get("unidade") or "").strip(),
                 })
         elif nome_arq.endswith(".txt"):
             for it in _parse_itens_de_texto_cotacao(conteudo.decode("utf-8", errors="ignore")):
-                dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(it["descricao"])
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(it["descricao"])
                 registros.append({
                     "codigo": it["codigo"],
                     "descricao": it["descricao"],
@@ -1231,6 +1374,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     "dn": dn_a,
                     "de": de_a,
                     "pn": pn_a,
+                    "aplicacao": aplic_a,
                     "descricao_tecnica": f"Unidade base: {it['unidade']}" if it.get("unidade") else "",
                 })
         elif nome_arq.endswith(".csv"):
@@ -1239,13 +1383,14 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
             col_cod = next((c for c in df.columns if _norm_sem_acento(c) in {"item", "codigo", "cod"}), None)
             col_dn = next((c for c in df.columns if _norm_sem_acento(c) in {"dn", "diametro nominal"}), None)
             col_de = next((c for c in df.columns if _norm_sem_acento(c) in {"de", "diametro externo"}), None)
+            col_aplic = next((c for c in df.columns if _norm_sem_acento(c) in {"aplicacao", "sistema", "uso"}), None)
             if not col_desc:
                 raise HTTPException(status_code=400, detail="Coluna 'Descrição' não encontrada no CSV.")
             for _, r in df.iterrows():
                 desc_val = str(r[col_desc]).strip() if pd.notna(r[col_desc]) else ""
                 if not desc_val:
                     continue
-                dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val)
                 registros.append({
                     "codigo": _limpar_codigo_numerico(r[col_cod]) if col_cod and pd.notna(r[col_cod]) else "",
                     "descricao": desc_val,
@@ -1254,6 +1399,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     "dn": (str(r[col_dn]).strip() if col_dn and pd.notna(r[col_dn]) else "") or dn_a,
                     "de": (str(r[col_de]).strip() if col_de and pd.notna(r[col_de]) else "") or de_a,
                     "pn": pn_a,
+                    "aplicacao": (str(r[col_aplic]).strip() if col_aplic and pd.notna(r[col_aplic]) else "") or aplic_a,
                     "descricao_tecnica": "",
                 })
         else:
@@ -1305,6 +1451,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
             col_cod = _achar(["Item", "Código", "Codigo", "Cod"])
             col_dn = _achar(["DN", "Diametro Nominal", "Diâmetro Nominal"])
             col_de = _achar(["DE", "Diametro Externo", "Diâmetro Externo"])
+            col_aplic = _achar(["Aplicação", "Aplicacao", "Sistema", "Uso"])
             if not col_desc:
                 raise HTTPException(status_code=400, detail="Coluna 'Descrição' não encontrada.")
 
@@ -1317,8 +1464,9 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 unid_limpa = str(r[col_unid]).strip() if (col_unid and pd.notna(r[col_unid])) else ""
                 dn_col_v = str(r[col_dn]).strip() if (col_dn and pd.notna(r[col_dn])) else ""
                 de_col_v = str(r[col_de]).strip() if (col_de and pd.notna(r[col_de])) else ""
+                aplic_col_v = str(r[col_aplic]).strip() if (col_aplic and pd.notna(r[col_aplic])) else ""
 
-                dn_a, de_a, pn_a, mat_a, cat_a = extrair_specs_descricao(desc_val)
+                dn_a, de_a, pn_a, mat_a, cat_a, aplic_a = extrair_specs_descricao(desc_val)
                 mat_map = _mapear_sigla_material(sigla_mat) or mat_a
                 if sigla_mat.upper() == "SER" and not cat_a:
                     cat_a = "Serviços / Engenharia"
@@ -1330,6 +1478,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                     "dn": dn_col_v or dn_a,
                     "de": de_col_v or de_a,
                     "pn": pn_a,
+                    "aplicacao": aplic_col_v or aplic_a,
                     "descricao_tecnica": f"Unidade base: {unid_limpa}" if unid_limpa else "",
                 })
 
@@ -1361,6 +1510,7 @@ def importar_base_itens_json(body: ImportBaseJsonIn):
                 dn=reg["dn"],
                 de=reg["de"],
                 pn=reg["pn"],
+                aplicacao=reg.get("aplicacao", ""),
                 descricao_tecnica=reg["descricao_tecnica"],
                 criar_se_nao_existir=True,
                 sobrescrever_existentes=body.sobrescrever_existentes,
@@ -1610,6 +1760,7 @@ def criar_cotacao_manual(body: CotacaoManualIn):
             dn=str(rm.get("dn", "")),
             de=str(rm.get("de", "")),
             pn=str(rm.get("pn", "")),
+            aplicacao=str(rm.get("aplicacao", "")),
             descricao_tecnica=_mesclar_texto_sem_perder(str(rm.get("descricao_tecnica", "")), it.observacoes.strip()),
             criar_se_nao_existir=False,
             sobrescrever_existentes=False,
