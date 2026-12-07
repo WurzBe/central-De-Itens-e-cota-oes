@@ -1087,3 +1087,16 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
         raise HTTPException(status_code=500, detail=f"Erro ao importar cotação: {exc}") from exc
     finally:
         conn.close()
+
+from pathlib import Path
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+BASE_DIR = Path(__file__).resolve().parent
+
+if (BASE_DIR / "index.html").exists():
+    @app.get("/")
+    def servir_index():
+        return FileResponse(BASE_DIR / "index.html")
+
+app.mount("/", StaticFiles(directory=str(BASE_DIR), html=True), name="static")
