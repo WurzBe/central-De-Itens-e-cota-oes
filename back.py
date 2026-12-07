@@ -43,7 +43,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.7.0")
+app = FastAPI(title="Central de Cotações API", version="2.8.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -222,6 +222,7 @@ def _init_db() -> None:
                     fornecedor_nome TEXT,
                     data_emissao TEXT,
                     data_cotacao TEXT,
+                    frete TEXT,
                     status TEXT DEFAULT 'Importada',
                     observacoes TEXT,
                     valor_total DOUBLE PRECISION DEFAULT 0,
@@ -323,6 +324,7 @@ def _init_db() -> None:
                     fornecedor_nome TEXT,
                     data_emissao TEXT,
                     data_cotacao TEXT,
+                    frete TEXT,
                     status TEXT DEFAULT 'Importada',
                     observacoes TEXT,
                     valor_total REAL DEFAULT 0,
@@ -393,6 +395,7 @@ def _init_db() -> None:
             "ALTER TABLE cotacoes ADD COLUMN fornecedor_nome TEXT",
             "ALTER TABLE cotacoes ADD COLUMN data_emissao TEXT",
             "ALTER TABLE cotacoes ADD COLUMN data_cotacao TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN frete TEXT",
             "ALTER TABLE cotacoes ADD COLUMN status TEXT DEFAULT 'Importada'",
             "ALTER TABLE cotacoes ADD COLUMN observacoes TEXT",
             "ALTER TABLE cotacoes ADD COLUMN valor_total REAL DEFAULT 0",
@@ -511,6 +514,7 @@ def _normalizar_cotacao(row: Dict[str, Any], itens_cotacao: Optional[List[Dict[s
     out["processo"] = processo or out["numero"]
     out["data_emissao"] = data_emissao
     out["data_cotacao"] = data_cotacao
+    out["frete"] = (row.get("frete") or "").strip() or "A confirmar"
     out["fornecedor_nome"] = fornecedor_nome or "Fornecedor não informado"
     out["valor_total"] = round(valor_total_col, 2)
     out["status"] = (row.get("status") or "Importada").strip()
@@ -616,6 +620,7 @@ class CabecalhoCotacao(BaseModel):
     processo: Optional[str] = ""
     data_emissao: Optional[str] = ""
     data_cotacao: Optional[str] = ""
+    frete: Optional[str] = ""
     observacoes: Optional[str] = ""
 
 
@@ -837,12 +842,17 @@ def extrair_texto_pdf(pdf_bytes: bytes) -> Tuple[str, str]:
 _NUM_RE = re.compile(
     r"(?<![A-Za-z0-9])(\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,4})|\d+(?:[.,]\d{1,4})?)(?![A-Za-z0-9])"
 )
+_MOEDA_NUM_RE = re.compile(
+    r"(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2,4}|\d+,\d{2,4})"
+)
 _UNID_RE = re.compile(
-    r"\b(UN|UND|PC|PÇ|KG|G|M|M2|M3|CJ|JG|CX|LT|L|BAR|VB|BR|RL|ROLO|TON|T)\b",
+    r"\b(UN|UND|PC|PÇ|KG|M|M2|M3|CJ|JG|CX|LT|L|BAR|VB|BR|RL|ROLO|TON)\b",
     re.IGNORECASE,
 )
 
 _RUÍDO_LINHA_PATTERNS = (
+    "embu das artes",
+    "cep",
     "condição de pagamento",
     "condicao de pagamento",
     "prazo de entrega",
@@ -850,7 +860,6 @@ _RUÍDO_LINHA_PATTERNS = (
     "validade",
     "observações",
     "observacoes",
-    "frete",
     "impostos",
     "icms",
     "ipi",
@@ -919,17 +928,36 @@ _SINAIS_ITEM_MATERIAL = (
 )
 
 
+def _extrair_frete(linhas: List[str]) -> str:
+    for ln in linhas:
+        low = ln.lower()
+        if "frete" in low:
+            m_cif = re.search(r"\b(CIF|FOB)\b", ln, re.IGNORECASE)
+            m_val = _MOEDA_NUM_RE.search(ln)
+            if m_cif and m_val:
+                return f"{m_cif.group(1).upper()} (R$ {m_val.group(1)})"
+            if m_cif:
+                return m_cif.group(1).upper()
+            if "incluso" in low or "cortesia" in low or "grátis" in low or "gratis" in low:
+                return "Incluso / Cortesia"
+            if m_val:
+                return f"R$ {m_val.group(1)}"
+            return ln[:80]
+    return "Não informado"
+
+
 def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
     linhas = [re.sub(r"\s+", " ", ln).strip() for ln in (texto or "").splitlines() if ln.strip()]
 
     fornecedor = ""
     numero = ""
     data_emissao = ""
+    frete = _extrair_frete(linhas)
 
-    for ln in linhas[:25]:
+    for ln in linhas[:35]:
         if not numero:
             m_num = re.search(
-                r"(?:COT(?:A[ÇC][AÃ]O)?|PROPOSTA|OR[ÇC]AMENTO|PEDIDO)\s*(?:N[º°o.]?|#|:)?\s*([A-Z0-9./_-]{2,25})",
+                r"(?:COT(?:A[ÇC][AÃ]O)?|PROPOSTA|OR[ÇC]AMENTO|PEDIDO|REQUISI[ÇC][AÃ]O|PROCESSO)\s*(?:N[º°o.]?|#|:)?\s*([A-Z0-9./_-]{2,25})",
                 ln,
                 re.IGNORECASE,
             )
@@ -951,23 +979,47 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 fornecedor = m_forn.group(1).strip()[:120]
 
     itens: List[Dict[str, Any]] = []
+    idx = 0
 
-    for ln in linhas:
+    while idx < len(linhas):
+        ln = linhas[idx]
         low = ln.lower()
+
         if any(p in low for p in _RUÍDO_LINHA_PATTERNS):
+            idx += 1
             continue
 
         tem_moeda_ou_unid = bool(re.search(r"\bR\$", ln, re.IGNORECASE)) or bool(_UNID_RE.search(ln))
         tem_nome_material = any(s in low for s in _SINAIS_ITEM_MATERIAL)
-        nums = [_parse_float_br(m.group(1)) for m in _NUM_RE.finditer(ln)]
 
         if not (tem_moeda_ou_unid or tem_nome_material):
-            continue
-        if len(nums) < 2 and not tem_moeda_ou_unid:
+            idx += 1
             continue
 
+        bloco = ln
+        j = idx + 1
+        while j < len(linhas):
+            prox = linhas[j]
+            prox_low = prox.lower()
+            if any(p in prox_low for p in _RUÍDO_LINHA_PATTERNS):
+                break
+            if any(s in prox_low for s in _SINAIS_ITEM_MATERIAL) and (
+                re.search(r"\bR\$", prox, re.IGNORECASE) or _UNID_RE.search(prox)
+            ):
+                break
+            if len(prox) <= 140 and not re.search(r"\b(cnpj|cpf|fone|e-mail|validade|pagamento)\b", prox_low):
+                bloco = f"{bloco} {prox}".strip()
+                j += 1
+            else:
+                break
+
+        idx = j
+
+        moedas = [_parse_float_br(m.group(1)) for m in _MOEDA_NUM_RE.finditer(bloco)]
+        todos_nums = [_parse_float_br(m.group(1)) for m in _NUM_RE.finditer(bloco)]
+
         unidade = "UN"
-        m_un = _UNID_RE.search(ln)
+        m_un = _UNID_RE.search(bloco)
         if m_un:
             unidade = m_un.group(1).upper()
             if unidade == "PÇ":
@@ -975,20 +1027,30 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
             elif unidade == "UND":
                 unidade = "UN"
 
-        qtd = nums[0] if (nums and nums[0] > 0) else 1.0
-        v_unit = max(0.0, nums[-2]) if len(nums) >= 2 else 0.0
-        v_total = max(0.0, nums[-1]) if len(nums) >= 1 else 0.0
+        qtd = 1.0
+        m_qtd_un = re.search(r"\b(\d+(?:[.,]\d+)?)\s*(?:UN|UND|PC|PÇ|KG|M|M2|M3|CJ|JG|CX|LT|L|BAR|VB|RL|TON)\b", bloco, re.IGNORECASE)
+        if m_qtd_un:
+            q_val = _parse_float_br(m_qtd_un.group(1))
+            if q_val > 0:
+                qtd = q_val
+        elif todos_nums and todos_nums[0] > 0 and todos_nums[0] < 10000 and len(moedas) >= 1:
+            qtd = todos_nums[0]
 
-        if qtd > 0 and v_unit > 0 and v_total > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
-            if len(nums) >= 3 and nums[-3] > 0 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
-                qtd = nums[-3]
-                v_unit = max(0.0, nums[-2])
-        elif v_total == 0 and v_unit > 0:
+        v_unit = 0.0
+        v_total = 0.0
+        if len(moedas) >= 2:
+            v_unit = max(0.0, moedas[-2])
+            v_total = max(0.0, moedas[-1])
+        elif len(moedas) == 1:
+            v_unit = max(0.0, moedas[0])
             v_total = round(qtd * v_unit, 4)
-        elif v_unit == 0 and v_total > 0 and qtd > 0:
+
+        if v_total <= 0 and v_unit > 0 and qtd > 0:
+            v_total = round(qtd * v_unit, 4)
+        elif v_unit <= 0 and v_total > 0 and qtd > 0:
             v_unit = round(v_total / qtd, 4)
 
-        desc_limpa = _NUM_RE.sub(" ", ln)
+        desc_limpa = _MOEDA_NUM_RE.sub(" ", bloco)
         desc_limpa = re.sub(r"\bR\$\s*", " ", desc_limpa, flags=re.IGNORECASE)
         desc_limpa = re.sub(r"\s*\|\s*", " ", desc_limpa)
         desc_limpa = re.sub(r"\s+", " ", desc_limpa).strip(" -|;:")
@@ -1027,6 +1089,7 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
             "fornecedor": fornecedor,
             "numero": numero,
             "data_emissao": data_emissao,
+            "frete": frete,
             "observacoes": "",
         },
         "itens": itens,
@@ -1150,7 +1213,7 @@ def exportar_backup():
         cotacao_itens = _rows_to_dicts(cur, cur.fetchall())
 
         payload = {
-            "versao": "2.7.0",
+            "versao": "2.8.0",
             "exportado_em": _now_iso(),
             "materiais": materiais,
             "fornecedores": fornecedores,
@@ -1936,6 +1999,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
     fornecedor_nome = (cab.fornecedor or "Fornecedor não informado").strip()
     numero = (cab.numero or cab.processo or "").strip()
     data_emissao = (cab.data_emissao or cab.data_cotacao or "").strip() or _today_str()
+    frete_val = (cab.frete or "").strip() or None
 
     conn = _get_conn()
     try:
@@ -2089,6 +2153,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                 "fornecedor_nome": fornecedor_nome,
                 "data_emissao": data_emissao,
                 "data_cotacao": data_emissao,
+                "frete": frete_val,
                 "status": "Importada",
                 "observacoes": cab.observacoes or "",
                 "valor_total": total_cotacao,
