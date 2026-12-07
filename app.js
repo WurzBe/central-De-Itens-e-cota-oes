@@ -68,6 +68,27 @@ function parseNumberBR(val) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function detectarAplicacaoMaterial(mat) {
+  const texto = [
+    mat.aplicacao || "",
+    mat.categoria || "",
+    mat.grupo_tecnico || "",
+    mat.nome || "",
+    mat.descricao || "",
+    mat.especificacao || "",
+    mat.descricao_tecnica || ""
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  const tags = [];
+  if (/\besgoto\b|rede coletora|\bjei\b|série normal|serie normal/i.test(texto)) tags.push("Esgoto");
+  if (/\bdrenagem\b|água pluvial|agua pluvial|águas pluviais|aguas pluviais|galeria/i.test(texto)) tags.push("Drenagem");
+  if (/\bágua\b|\bagua\b|adutora|potável|potavel|reservatório|reservatorio/i.test(texto)) tags.push("Água");
+  if (/\bincêndio\b|\bincendio\b|hidrante/i.test(texto)) tags.push("Incêndio");
+  return tags;
+}
+
 function showToast(msg, type = "info") {
   const el = $("#toast");
   if (!el) return;
@@ -122,7 +143,7 @@ function popularSelectsEstaticos() {
   const materiaisFab = ["Aço Carbono", "Aço Inox", "Ferro Fundido", "PVC / CPVC", "PEAD", "Latão / Bronze", "Outro"];
   const conexoes = ["Flangeada", "Rosqueada", "Soldável", "Ponta e Bolsa", "Wafer / Lug", "Outro"];
   const acionamentos = ["Manual (Volante / Alavanca)", "Motorizado / Elétrico", "Pneumático", "Hidráulico", "N/A"];
-  const aplicacoes = ["Água Bruta", "Água Tratada", "Esgoto", "Utilidades / Ar", "Químicos", "Geral"];
+  const aplicacoes = ["Água Bruta", "Água Tratada", "Esgoto", "Drenagem", "Utilidades / Ar", "Químicos", "Geral"];
   const relacoes = ["Fornecedor Homologado", "Cotou Recentemente", "Fabricante", "Distribuidor", "Alternativo"];
 
   const fill = (id, list, placeholder = "") => {
@@ -302,14 +323,15 @@ function getMateriaisFiltrados() {
     const desc = (m.nome || m.descricao || "").toLowerCase();
     const cod = (m.codigo || "").toLowerCase();
     const spec = (m.especificacao || m.material_fabricacao || m.descricao_tecnica || "").toLowerCase();
+    const aplic = (m.aplicacao || "").toLowerCase();
     const dn = String(m.dn || "").toLowerCase();
     const fab = (m.fabricante || "").toLowerCase();
     const mCat = (m.categoria || m.grupo_tecnico || "").toLowerCase();
     const mSt = (m.status || "em revisão").toLowerCase();
 
-    if (busca && !`${cod} ${desc} ${spec} ${dn} ${fab}`.includes(busca)) return false;
+    if (busca && !`${cod} ${desc} ${spec} ${aplic} ${dn} ${fab}`.includes(busca)) return false;
     if (cat && !mCat.includes(cat)) return false;
-    if (matFab && !`${spec} ${desc}`.includes(matFab)) return false;
+    if (matFab && !`${spec} ${desc} ${aplic}`.includes(matFab)) return false;
     if (status && mSt !== status) return false;
     return true;
   });
@@ -338,18 +360,20 @@ function renderDetalheMaterial(mat) {
   const vincsMat = state.vinculos.filter((v) => String(v.material_id) === String(mat.id));
   const itensCotMat = state.comparativoItens.filter((it) => String(it.material_id) === String(mat.id));
   const resPreco = resumoPrecoMaterial(mat.id);
+  const aplicacoes = detectarAplicacaoMaterial(mat);
 
   box.innerHTML = `
     <div class="detail-header">
       <div>
         <span class="code-tag">${escapeHtml(mat.codigo || `#${mat.id}`)}</span>
-        <h3>${escapeHtml(desc)}</h3>
+        <h3 style="margin-top:0.25rem;">${escapeHtml(desc)}</h3>
       </div>
       <span class="pill">${escapeHtml(mat.status || "Em revisão")}</span>
     </div>
 
     <div class="pills">
       <span class="pill">Unidade: ${escapeHtml(mat.unidade || "UN")}</span>
+      ${aplicacoes.map((a) => `<span class="pill">${escapeHtml(a)}</span>`).join("")}
       ${mat.categoria || mat.grupo_tecnico ? `<span class="pill">${escapeHtml(mat.categoria || mat.grupo_tecnico)}</span>` : ""}
       ${mat.dn ? `<span class="pill">DN ${escapeHtml(mat.dn)}</span>` : ""}
       ${mat.pn ? `<span class="pill">PN ${escapeHtml(mat.pn)}</span>` : ""}
@@ -366,7 +390,7 @@ function renderDetalheMaterial(mat) {
       </div>
     </div>
 
-    <p class="muted-text" style="margin-bottom:0.75rem;">
+    <p class="muted-text" style="margin-bottom:0.75rem; white-space:normal; word-break:break-word;">
       <strong>Especificação:</strong> ${escapeHtml(mat.especificacao || mat.descricao_tecnica || "Não informada")}
     </p>
 
@@ -432,12 +456,13 @@ function renderCatalogo() {
         tbodyEl.innerHTML = paginaItens
           .map((m) => {
             const p = resumoPrecoMaterial(m.id);
+            const aplicacoes = detectarAplicacaoMaterial(m);
             const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
             return `
               <tr class="${selected}" data-mat-id="${escapeHtml(m.id)}">
                 <td><span class="code-tag">${escapeHtml(m.codigo || m.id)}</span></td>
                 <td>${escapeHtml(m.nome || m.descricao || "-")}</td>
-                <td>${escapeHtml(m.material_fabricacao || m.especificacao || m.grupo_tecnico || "-")}</td>
+                <td>${escapeHtml([...aplicacoes, m.material_fabricacao || m.especificacao || m.grupo_tecnico].filter(Boolean).join(" · ") || "-")}</td>
                 <td>${p.menorPreco !== null ? formatCurrency(p.menorPreco) : "—"}</td>
                 <td>${escapeHtml(p.melhorFornecedor)}</td>
                 <td>${p.qtdCots}</td>
@@ -458,6 +483,12 @@ function renderCatalogo() {
         cardsEl.innerHTML = paginaItens
           .map((m) => {
             const p = resumoPrecoMaterial(m.id);
+            const aplicacoes = detectarAplicacaoMaterial(m);
+            const metaPartes = [
+              ...aplicacoes,
+              m.categoria || m.grupo_tecnico || "Geral",
+              m.status || "Em revisão"
+            ].filter(Boolean);
             const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
             return `
               <div class="mat-card ${selected}" data-mat-id="${escapeHtml(m.id)}">
@@ -465,10 +496,7 @@ function renderCatalogo() {
                   <span><span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span> · ${escapeHtml(m.nome || m.descricao || "Sem descrição")}</span>
                   <span class="price-tag">${p.menorPreco !== null ? formatCurrency(p.menorPreco) : m.unidade || "UN"}</span>
                 </div>
-                <div class="mat-card-meta">
-                  ${escapeHtml(m.categoria || m.grupo_tecnico || "Geral")} · ${escapeHtml(m.status || "Em revisão")}
-                  ${m.especificacao ? ` · ${escapeHtml(m.especificacao)}` : ""}
-                </div>
+                <div class="mat-card-meta">${escapeHtml(metaPartes.join(" · "))}</div>
               </div>
             `;
           })
@@ -541,6 +569,7 @@ function renderGestaoMateriais() {
 
   listaEl.innerHTML = filtrados
     .map((m) => {
+      const aplicacoes = detectarAplicacaoMaterial(m);
       const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
       return `
         <div class="mat-card ${selected}" data-edit-mat-id="${escapeHtml(m.id)}">
@@ -548,7 +577,7 @@ function renderGestaoMateriais() {
             <span><span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span> · ${escapeHtml(m.nome || m.descricao || "")}</span>
             <span class="price-tag">${escapeHtml(m.status || "Em revisão")}</span>
           </div>
-          <div class="mat-card-meta">${escapeHtml(m.especificacao || m.unidade || "UN")}</div>
+          <div class="mat-card-meta">${escapeHtml([...aplicacoes, m.especificacao || m.unidade || "UN"].filter(Boolean).join(" · "))}</div>
         </div>
       `;
     })

@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.5.0")
+app = FastAPI(title="Central de Cotações API", version="2.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -423,6 +423,20 @@ def _init_db() -> None:
 _init_db()
 
 
+def _detectar_aplicacao_texto(texto: str) -> Optional[str]:
+    t = (texto or "").lower()
+    encontrados: List[str] = []
+    if re.search(r"\besgoto\b|rede coletora|\bjei\b|série normal|serie normal", t):
+        encontrados.append("Esgoto")
+    if re.search(r"\bdrenagem\b|água pluvial|agua pluvial|águas pluviais|aguas pluviais|galeria", t):
+        encontrados.append("Drenagem")
+    if re.search(r"\bágua\b|\bagua\b|adutora|potável|potavel|reservatório|reservatorio", t):
+        encontrados.append("Água")
+    if re.search(r"\bincêndio\b|\bincendio\b|hidrante", t):
+        encontrados.append("Incêndio")
+    return ", ".join(encontrados) if encontrados else None
+
+
 def _normalizar_material(row: Dict[str, Any]) -> Dict[str, Any]:
     nome_val = (row.get("nome") or row.get("descricao") or "").strip()
     desc_val = (row.get("descricao") or row.get("nome") or "").strip()
@@ -436,10 +450,14 @@ def _normalizar_material(row: Dict[str, Any]) -> Dict[str, Any]:
             unidade_raw = m_un.group(1).strip()
 
     status_raw = (row.get("status") or "").strip()
-    if not status_raw or "revis" in status_raw.lower() and "√" in status_raw:
+    if not status_raw or ("revis" in status_raw.lower() and "√" in status_raw):
         status_final = "Em revisão"
     else:
         status_final = status_raw
+
+    aplicacao_val = (row.get("aplicacao") or "").strip() or _detectar_aplicacao_texto(
+        f"{nome_val} {desc_val} {row.get('especificacao') or ''} {row.get('descricao_tecnica') or ''} {cat_val or ''}"
+    )
 
     out = dict(row)
     out["nome"] = nome_val
@@ -447,6 +465,7 @@ def _normalizar_material(row: Dict[str, Any]) -> Dict[str, Any]:
     out["unidade"] = unidade_raw or "UN"
     out["categoria"] = cat_val
     out["grupo_tecnico"] = grupo_val
+    out["aplicacao"] = aplicacao_val
     out["status"] = status_final
     return out
 
@@ -476,7 +495,13 @@ def _normalizar_cotacao(row: Dict[str, Any], itens_cotacao: Optional[List[Dict[s
     valor_total_col = float(row.get("valor_total") or 0.0)
     if valor_total_col <= 0 and itens_cotacao:
         valor_total_col = round(
-            sum(float(i.get("valor_total") or (float(i.get("quantidade") or 1) * float(i.get("valor_unitario") or i.get("preco_unitario") or 0))) for i in itens_cotacao),
+            sum(
+                float(
+                    i.get("valor_total")
+                    or (float(i.get("quantidade") or 1) * float(i.get("valor_unitario") or i.get("preco_unitario") or 0))
+                )
+                for i in itens_cotacao
+            ),
             2,
         )
 
@@ -491,7 +516,12 @@ def _normalizar_cotacao(row: Dict[str, Any], itens_cotacao: Optional[List[Dict[s
     return out
 
 
-def _normalizar_item_cotacao(row: Dict[str, Any], mat_map: Dict[int, Dict[str, Any]], forn_map: Dict[int, Dict[str, Any]], cot_map: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
+def _normalizar_item_cotacao(
+    row: Dict[str, Any],
+    mat_map: Dict[int, Dict[str, Any]],
+    forn_map: Dict[int, Dict[str, Any]],
+    cot_map: Dict[int, Dict[str, Any]],
+) -> Dict[str, Any]:
     mat_id = row.get("material_id")
     forn_id = row.get("fornecedor_id")
     cot_id = row.get("cotacao_id")
@@ -843,12 +873,28 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         "condições de pagamento",
         "prazo de entrega",
         "validade da proposta",
+        "validade",
         "observacoes",
         "observações",
         "frete",
         "impostos",
         "icms",
         "ipi",
+        "pis",
+        "cofins",
+        "cnpj",
+        "cpf",
+        "fone",
+        "telefone",
+        "e-mail",
+        "email",
+        "proposta",
+        "orçamento",
+        "orcamento",
+        "garantimos",
+        "atraso de pagamento",
+        "cancelado para pedidos",
+        "data:",
         "[tabelas]",
     )
 
@@ -888,7 +934,7 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         desc_limpa = re.sub(r"\s*\|\s*", " ", desc_limpa)
         desc_limpa = re.sub(r"\s+", " ", desc_limpa).strip(" -|;:")
 
-        if len(desc_limpa) < 4:
+        if len(desc_limpa) < 5 or re.fullmatch(r"[A-Za-zÀ-ÿçÇ\s()/%.-]{1,28}[:/]\s*", desc_limpa):
             continue
 
         specs = extrair_especificacoes_tecnicas(desc_limpa)
@@ -1032,7 +1078,11 @@ def listar_materiais(q: Optional[str] = None):
         if q and q.strip():
             like = f"%{q.strip()}%"
             op = "ILIKE" if IS_POSTGRES else "LIKE"
-            campos = [c for c in ["codigo", "nome", "descricao", "especificacao", "categoria", "grupo_tecnico", "dn", "fabricante"] if c in cols]
+            campos = [
+                c
+                for c in ["codigo", "nome", "descricao", "especificacao", "categoria", "grupo_tecnico", "aplicacao", "dn", "fabricante"]
+                if c in cols
+            ]
             where_sql = " OR ".join([f"{c} {op} ?" for c in campos])
             cur.execute(_sql(f"SELECT * FROM materiais WHERE {where_sql} ORDER BY id DESC"), tuple([like] * len(campos)))
         else:
@@ -1055,6 +1105,9 @@ def criar_material(payload: MaterialIn):
             f"{texto_nome} {payload.especificacao or ''} {payload.descricao_tecnica or ''}"
         )
         cat = payload.categoria or payload.grupo_tecnico or grupo
+        aplic = (payload.aplicacao or "").strip() or _detectar_aplicacao_texto(
+            f"{texto_nome} {payload.especificacao or ''} {payload.descricao_tecnica or ''} {cat or ''}"
+        )
         agora = _now_iso()
 
         novo_id = _insert_dynamic(
@@ -1076,7 +1129,7 @@ def criar_material(payload: MaterialIn):
                 "material_fabricacao": (payload.material_fabricacao or "").strip() or None,
                 "tipo_conexao": (payload.tipo_conexao or "").strip() or None,
                 "acionamento": (payload.acionamento or "").strip() or None,
-                "aplicacao": (payload.aplicacao or "").strip() or None,
+                "aplicacao": aplic,
                 "descricao_tecnica": (payload.descricao_tecnica or "").strip() or None,
                 "status": (payload.status or "Em revisão").strip() or "Em revisão",
                 "criado_em": agora,
@@ -1117,6 +1170,16 @@ def atualizar_material(material_id: int, payload: MaterialIn):
             f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''}"
         )
         cat = payload.categoria or payload.grupo_tecnico or atual.get("categoria") or grupo
+        aplic = (
+            payload.aplicacao
+            if payload.aplicacao is not None
+            else (
+                atual.get("aplicacao")
+                or _detectar_aplicacao_texto(
+                    f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''} {atual.get('descricao_tecnica') or ''}"
+                )
+            )
+        )
 
         _update_dynamic(
             conn,
@@ -1140,7 +1203,7 @@ def atualizar_material(material_id: int, payload: MaterialIn):
                 ),
                 "tipo_conexao": payload.tipo_conexao if payload.tipo_conexao is not None else atual.get("tipo_conexao"),
                 "acionamento": payload.acionamento if payload.acionamento is not None else atual.get("acionamento"),
-                "aplicacao": payload.aplicacao if payload.aplicacao is not None else atual.get("aplicacao"),
+                "aplicacao": aplic,
                 "descricao_tecnica": (
                     payload.descricao_tecnica if payload.descricao_tecnica is not None else atual.get("descricao_tecnica")
                 ),
@@ -1246,6 +1309,9 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                 or classificar_grupo_tecnico(f"{nome_final} {spec_final or ''}")
             )
             cat_final = str(item.get("categoria") or grupo_final or "").strip() or None
+            aplic_final = str(item.get("aplicacao") or "").strip() or _detectar_aplicacao_texto(
+                f"{nome_final} {spec_final or ''} {cat_final or ''}"
+            )
 
             existente = None
             if codigo_final:
@@ -1278,6 +1344,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                             "unidade": unidade_final,
                             "categoria": cat_final,
                             "grupo_tecnico": grupo_final,
+                            "aplicacao": aplic_final,
                             "especificacao": spec_final,
                         },
                     )
@@ -1293,6 +1360,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                         "unidade": unidade_final,
                         "categoria": cat_final,
                         "grupo_tecnico": grupo_final,
+                        "aplicacao": aplic_final,
                         "especificacao": spec_final,
                         "status": "Em revisão",
                         "criado_em": agora,
@@ -1545,7 +1613,9 @@ def excluir_vinculo(vinculo_id: int):
         conn.close()
 
 
-def _carregar_contexto_cotacoes(conn) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+def _carregar_contexto_cotacoes(
+    conn,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
     cur = conn.cursor()
     cur.execute("SELECT * FROM materiais")
     mats = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
@@ -1763,6 +1833,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                 ]
                 spec_str = " | ".join([p for p in spec_partes if p]) or None
                 grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
+                aplic = _detectar_aplicacao_texto(f"{item.descricao} {spec_str or ''}")
 
                 mat_id = _insert_dynamic(
                     conn,
@@ -1774,6 +1845,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                         "unidade": item.unidade or "UN",
                         "categoria": grupo,
                         "grupo_tecnico": grupo,
+                        "aplicacao": aplic,
                         "especificacao": spec_str,
                         "dn": item.dn,
                         "de": item.de,
@@ -1790,6 +1862,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                 grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
 
             if not mat_id:
+                aplic = _detectar_aplicacao_texto(item.descricao)
                 mat_id = _insert_dynamic(
                     conn,
                     "materiais",
@@ -1800,6 +1873,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                         "unidade": item.unidade or "UN",
                         "categoria": grupo,
                         "grupo_tecnico": grupo,
+                        "aplicacao": aplic,
                         "dn": item.dn,
                         "de": item.de,
                         "pn": item.pn,
