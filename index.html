@@ -349,12 +349,12 @@
           <div id="cot-manual-feedback" class="import-feedback hidden"></div>
         </div>
 
-        <!-- Importar Planilha de Cotação -->
+        <!-- Importar Planilha ou PDF de Cotação -->
         <div id="cot-mode-import" class="card hidden">
-          <h3>📥 Importar Planilha de Cotação (.xlsx ou .csv)</h3>
-          <p class="muted-text">Suporta planilhas com coluna de preço/fornecedor ou múltiplas colunas de preço por fornecedor.</p>
+          <h3>📥 Importar Cotação (PDF, XLSX ou CSV)</h3>
+          <p class="muted-text">PDF passa por pré-leitura por página, OCR quando necessário e conferência antes de gravar. Planilhas mantêm o fluxo atual.</p>
           <form id="form-import-cotacao" class="form-grid">
-            <label>Arquivo (.xlsx / .csv) * <input type="file" id="arq-cotacao" accept=".xlsx,.xls,.csv" /></label>
+            <label>Arquivo (PDF / XLSX / CSV) * <input type="file" id="arq-cotacao" accept=".pdf,.xlsx,.xlsb,.xls,.csv,.txt,.json" /></label>
             <label>Nome da aba (se .xlsx) <input type="text" id="nome-aba-cotacao" placeholder="Deixe vazio para a 1ª aba" /></label>
             <label>Processo / Referência <input type="text" id="proc-import-cotacao" placeholder="Ex: Cotação Válvulas 2026" /></label>
             <label>Data da cotação <input type="date" id="data-import-cotacao" /></label>
@@ -367,6 +367,16 @@
             </button>
           </form>
           <div id="import-cot-feedback" class="import-feedback hidden"></div>
+          <section id="pdf-preview-panel" class="pdf-preview-panel hidden" aria-live="polite">
+            <div class="pdf-preview-heading">
+              <div><h4>Conferência da leitura do PDF</h4><p class="muted-text" id="pdf-preview-summary"></p></div>
+              <span class="pdf-preview-tag">Não salvo ainda</span>
+            </div>
+            <div class="pdf-preview-meta" id="pdf-preview-meta"></div>
+            <div class="table-wrap"><table class="pdf-preview-table"><thead><tr><th>Item / Código</th><th>Descrição</th><th>Qtd.</th><th>Un.</th><th>Preço unitário</th><th>Prazo</th><th>Página</th><th>Leitura</th><th>Incluir</th></tr></thead><tbody id="pdf-preview-rows"></tbody></table></div>
+            <div class="pdf-preview-actions"><button type="button" id="btn-cancelar-preview" class="btn-secondary">Cancelar</button><button type="button" id="btn-confirmar-preview" class="btn-primary">Conferi — importar itens selecionados</button></div>
+            <div id="pdf-preview-warnings" class="muted-text"></div>
+          </section>
         </div>
 
         <!-- Histórico & Processos -->

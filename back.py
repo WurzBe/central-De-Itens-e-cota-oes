@@ -2000,6 +2000,232 @@ def criar_cotacao_manual(body: CotacaoManualIn):
     return {"ok": True, "cotacao_id": cot_id, "itens_inseridos": inseridos, "frete": frete_limpo}
 
 
+def _extrair_paginas_pdf(conteudo_bytes: bytes):
+    """Extrai texto por página; OCR é aplicado somente nas páginas sem texto útil."""
+    paginas = []
+    erros_ocr = []
+    if PdfReader is None:
+        raise HTTPException(status_code=500, detail="Biblioteca pypdf não instalada. Execute: pip install pypdf")
+    try:
+        reader = PdfReader(io.BytesIO(conteudo_bytes))
+        for indice, pg in enumerate(reader.pages, start=1):
+            texto = (pg.extract_text() or "").strip()
+            origem = "texto_pdf"
+            if len(re.sub(r"[^A-Za-zÀ-ÿ0-9]", "", texto)) < 35:
+                texto = ""
+                try:
+                    import pypdfium2 as pdfium
+                    import pytesseract
+                    pdfium_doc = pdfium.PdfDocument(conteudo_bytes)
+                    bitmap = pdfium_doc[indice - 1].render(scale=2.7)
+                    imagem = bitmap.to_pil()
+                    try:
+                        texto = pytesseract.image_to_string(imagem, lang="por+eng") or ""
+                    except Exception:
+                        texto = pytesseract.image_to_string(imagem, lang="por") or ""
+                    origem = "ocr" if texto.strip() else "sem_texto"
+                except Exception as exc:
+                    erros_ocr.append(f"Página {indice}: {type(exc).__name__}: {exc}")
+                    origem = "ocr_indisponivel"
+            linhas = []
+            for linha in texto.splitlines():
+                linha = re.sub(r"\s+", " ", linha).strip()
+                if linha and not _linha_parece_lixo_binario(linha):
+                    linhas.append(linha)
+            paginas.append({"pagina": indice, "texto": "\n".join(linhas), "origem": origem})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Não foi possível abrir o PDF: {type(exc).__name__}: {exc}")
+    return paginas, erros_ocr
+
+
+def _parse_itens_pdf_layout(texto: str, fornecedor: str = ""):
+    """Leitores conservadores para layouts tabulares conhecidos; não usa números de specs como preços."""
+    linhas = [re.sub(r"\s+", " ", x).strip() for x in texto.splitlines() if x.strip()]
+    low = _norm_sem_acento(texto)
+    saida = []
+    money_re = re.compile(r"(?<![A-Za-z0-9])(?:R\$\s*)?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2})(?!\d)")
+
+    if "avk valvulas" in low and "r$ unitario" in low:
+        # Estrutura AVK: número do item, TAG(s), descrição multilinha, quantidade,
+        # preço unitário e total. Apenas linhas monetárias próximas da quantidade são preços.
+        starts = [i for i, ln in enumerate(linhas) if re.match(r"^(?:[1-9]|[1-9]\d)(?:\s+CAJ-RES-[A-Z0-9-]+)?$", ln)]
+        for pos, ini in enumerate(starts):
+            fim = starts[pos + 1] if pos + 1 < len(starts) else len(linhas)
+            bloco = linhas[ini + 1:fim]
+            qidx = next((j for j, ln in enumerate(bloco) if re.search(r"\b\d+(?:,\d{2})\s*R\$", ln)), None)
+            if qidx is None:
+                continue
+            linha_valores = bloco[qidx]
+            qtd_match = re.search(r"(\d+(?:,\d{2}))\s*R\$", linha_valores)
+            qtd = _parse_preco(qtd_match.group(1)) if qtd_match else None
+            if not qtd or qtd <= 0:
+                continue
+            antes = bloco[:qidx]
+            prefixo_linha = linha_valores[:qtd_match.start()].strip() if qtd_match else ""
+            if prefixo_linha:
+                antes.append(prefixo_linha)
+            tags = [x for x in antes if re.fullmatch(r"[A-Z0-9][A-Z0-9-]{4,}", x)]
+            desc = [x for x in antes if x not in tags and not _eh_ruido_ou_cabecalho_generico(x)]
+            depois = bloco[qidx:]
+            valores = []
+            prazo = ""
+            for ln in depois:
+                if re.search(r"\b(?:ate|até)\s+\d+\s+dias?", ln, re.I):
+                    prazo = ln
+                if "r$" in _norm_sem_acento(ln):
+                    vals = money_re.findall(ln)
+                    # Na tabela AVK, quantidade, unitário e total podem estar na mesma linha.
+                    vals = [v for v in vals if _parse_preco(v) is not None]
+                    if ln == linha_valores and vals:
+                        vals = [v for v in vals if _parse_preco(v) != qtd]
+                    valores.extend([_parse_preco(v) for v in vals if _parse_preco(v) is not None])
+            if not desc or not valores:
+                continue
+            # Linhas AVK mostram unitário e total; se o total estiver ausente, não assumir.
+            unit = valores[0]
+            if len(valores) >= 2 and abs(qtd * unit - valores[1]) <= max(0.10, valores[1] * 0.015):
+                total_ok = True
+            else:
+                total_ok = False
+            if not total_ok:
+                continue
+            descricao = " — ".join(desc)
+            saida.append({"codigo": re.match(r"\d+", linhas[ini]).group(0), "descricao": descricao[:1200], "quantidade": qtd,
+                          "unidade": "un", "preco_unitario": unit, "prazo_entrega": prazo,
+                          "tags": tags, "total_calculado": round(qtd * unit, 2), "total_documento": valores[1]})
+        return saida
+
+    if "conaut controles automaticos" in low and "descricao resumida dos produtos ofertados" in low:
+        # Layout CONAUT: só considerar o quadro de produtos, nunca dados de CNPJ/impostos/condições.
+        try:
+            ini = next(i for i, ln in enumerate(linhas) if "descricao resumida dos produtos ofertados" in _norm_sem_acento(ln))
+        except StopIteration:
+            return []
+        fim = next((i for i in range(ini + 1, len(linhas)) if "total com impostos indicados" in _norm_sem_acento(linhas[i])), len(linhas))
+        bloco = linhas[ini + 1:fim]
+        # O texto do CONAUT costuma manter quantidade, descrição e preços em linhas separadas,
+        # mas algumas versões juntam a quantidade à primeira linha da descrição.
+        i = 0
+        while i < len(bloco):
+            m_item = re.match(r"^(0?\d{1,2})\s+(\d+,\d{2})\s*(.*)$", bloco[i])
+            if not m_item:
+                i += 1
+                continue
+            item_no, qtd_txt, primeira_desc = m_item.groups()
+            qtd = _parse_preco(qtd_txt)
+            desc = [primeira_desc] if primeira_desc else []
+            j = i + 1
+            while j < len(bloco) and not re.search(r"\b\d+\s*dias?\b", bloco[j], re.I):
+                if not re.search(r"(?:NCM:|ICMS Incluso|PIS Incluso|COFINS Incluso|IPI Incluso)", bloco[j], re.I):
+                    desc.append(bloco[j])
+                j += 1
+            if j >= len(bloco):
+                break
+            prazo_linha = bloco[j]
+            prazo_match = re.search(r"\b\d+\s*dias?\b", prazo_linha, re.I)
+            prazo = prazo_match.group(0) if prazo_match else prazo_linha
+            nums = []
+            if prazo_match:
+                linha_apos_prazo = re.split(r"\b\d+\s*dias?\b", prazo_linha, maxsplit=1, flags=re.I)[-1]
+                linha_apos_prazo = re.split(r"\bNCM:", linha_apos_prazo, flags=re.I)[0]
+                nums.extend([_parse_preco(v) for v in money_re.findall(linha_apos_prazo) if _parse_preco(v) is not None])
+            j += 1
+            while j < len(bloco) and len(nums) < 2:
+                # Parar ao entrar no bloco de impostos; esses valores não são preços dos itens.
+                if re.search(r"(?:ICMS Incluso|PIS Incluso|COFINS Incluso|IPI Incluso|Total com impostos)", bloco[j], re.I):
+                    break
+                linha_preco = re.split(r"\bNCM:", bloco[j], flags=re.I)[0]
+                vals = money_re.findall(linha_preco)
+                nums.extend([_parse_preco(v) for v in vals if _parse_preco(v) is not None])
+                j += 1
+            if qtd and len(nums) >= 2 and desc:
+                unit, total = nums[0], nums[1]
+                if abs(qtd * unit - total) <= max(.10, total * .015):
+                    saida.append({"codigo":item_no,"descricao":" ".join(desc).strip()[:1200],"quantidade":qtd,"unidade":"un",
+                                  "preco_unitario":unit,"prazo_entrega":prazo,"total_calculado":round(qtd*unit,2),"total_documento":total})
+            i = max(j, i + 1)
+        return saida
+    return []
+
+
+@app.post("/api/cotacoes/pdf/preview")
+def preview_pdf_cotacao(body: ImportCotacaoJsonIn):
+    """Pré-visualiza os dados extraídos sem criar cotação, material ou fornecedor."""
+    conteudo = _decode_base64_file(body.file_base64)
+    if not conteudo:
+        raise HTTPException(status_code=400, detail="O PDF enviado está vazio.")
+    if not (body.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Envie um arquivo PDF.")
+    paginas, erros_ocr = _extrair_paginas_pdf(conteudo)
+    itens = []
+    texto_documento = "\n".join(pg["texto"] for pg in paginas)
+    itens_layout = _parse_itens_pdf_layout(texto_documento)
+    layout_conhecido = any(marca in _norm_sem_acento(texto_documento) for marca in ("avk valvulas", "conaut controles automaticos"))
+    if itens_layout:
+        # O leitor especializado encontrou uma tabela e validou a relação quantidade x total.
+        # Mapear os itens para a página de origem pelo trecho da descrição.
+        for item in itens_layout:
+            pagina_origem = next((pg["pagina"] for pg in paginas if any(t in pg["texto"] for t in item.get("tags", [])) and item.get("tags")), None)
+            if pagina_origem is None:
+                pagina_origem = next((pg["pagina"] for pg in paginas if item["descricao"].split(" — ")[0][:35] in pg["texto"]), 1)
+            pg_origem = next((pg for pg in paginas if pg["pagina"] == pagina_origem), paginas[0])
+            itens.append({**item, "pagina": pagina_origem, "origem_leitura": pg_origem["origem"], "confianca": "alto", "revisar": False})
+    elif not layout_conhecido:
+      for pg in paginas:
+        if not pg["texto"]:
+            continue
+        for item in _parse_itens_de_texto_cotacao(pg["texto"]):
+              descricao = (item.get("descricao") or "").strip()
+              preco = item.get("preco_unitario")
+              qtd = item.get("quantidade")
+              ok, motivo = _validar_item_minimo(descricao, preco_unitario=preco, exigir_preco=True)
+              if not ok:
+                  continue
+              # Nível é uma triagem explicável, não uma probabilidade estatística.
+              campos = sum([bool(descricao), preco is not None, bool(qtd), bool(item.get("codigo"))])
+              nivel = "alto" if campos >= 4 and pg["origem"] == "texto_pdf" else ("medio" if campos >= 3 else "baixo")
+              itens.append({
+                  "codigo": item.get("codigo", ""),
+                  "descricao": descricao,
+                  "quantidade": qtd,
+                  "unidade": item.get("unidade", "un"),
+                  "preco_unitario": preco,
+                  "prazo_entrega": item.get("prazo_entrega", ""),
+                  "pagina": pg["pagina"],
+                  "origem_leitura": pg["origem"],
+                  "confianca": nivel,
+                  "revisar": nivel != "alto",
+              })
+    texto_completo = "\n".join(pg["texto"] for pg in paginas)
+    cnpj_match = re.search(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b", texto_completo)
+    proposta_match = re.search(r"(?:proposta|or[cç]amento|cot[aã]?[cç][aã]o)\s*(?:n[º°.]?\s*)?[:#-]?\s*([A-Z0-9./-]{3,})", texto_completo, re.I)
+    frete = (body.frete_padrao or "").strip().upper() or _extrair_frete_texto(texto_completo)
+    data = (body.data_cotacao or "").strip() or _extrair_data_texto(texto_completo)
+    fornecedor = (body.fornecedor_padrao or "").strip() or _extrair_fornecedor_texto(texto_completo) or ""
+    if not itens:
+        detalhe = "Não foram identificados itens com descrição e preço com segurança. Nenhum dado foi gravado."
+        if erros_ocr:
+            detalhe += " Verifique a instalação/configuração do Tesseract e o idioma português."
+        raise HTTPException(status_code=422, detail=detalhe)
+    return {
+        "ok": True,
+        "arquivo": body.filename,
+        "paginas": len(paginas),
+        "paginas_com_texto": sum(bool(pg["texto"]) for pg in paginas),
+        "paginas_ocr": sum(pg["origem"] == "ocr" for pg in paginas),
+        "fornecedor_sugerido": fornecedor,
+        "cnpj": cnpj_match.group(0) if cnpj_match else "",
+        "numero_proposta": proposta_match.group(1) if proposta_match else "",
+        "data_cotacao_sugerida": data,
+        "frete_sugerido": frete,
+        "itens": itens,
+        "avisos": erros_ocr,
+        "mensagem": "Pré-leitura concluída. Confira e edite os campos antes de importar.",
+    }
+
+
 @app.post("/api/cotacoes/importar-json")
 def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
     try:

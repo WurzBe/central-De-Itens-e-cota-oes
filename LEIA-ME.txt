@@ -1,0 +1,41 @@
+CENTRAL DE SUPRIMENTOS — ATUALIZAÇÃO DA LEITURA DE PDF
+
+ARQUIVOS
+- back.py: adiciona endpoint de pré-leitura por página e OCR seletivo, sem gravar no banco.
+- index.html: adiciona painel de conferência da leitura.
+- app.js: PDFs abrem a prévia editável; a importação só ocorre após confirmação.
+- styles.css: estilos do painel de conferência, preservando o tema atual.
+
+INSTALAÇÃO
+1. Faça uma cópia de segurança da pasta atual do projeto e do arquivo central.db.
+2. Substitua os quatro arquivos pelos arquivos deste pacote.
+3. No PowerShell, dentro da pasta do projeto e com .venv ativado, execute:
+   python -m pip install --upgrade pypdf pypdfium2 pytesseract
+4. Para OCR de PDFs digitalizados, instale o aplicativo Tesseract OCR no Windows e o pacote de idioma Portuguese (por). O executável tesseract.exe precisa estar no PATH. Sem isso, PDFs que já têm texto continuam funcionando; páginas escaneadas serão sinalizadas.
+5. Inicie a API:
+   python -m uvicorn back:app --reload --host 127.0.0.1 --port 8000
+6. Abra o frontend pelo Live Server, normalmente http://127.0.0.1:5500/.
+
+COMO USAR
+1. Abra Cotações & Preços > Importar Cotação.
+2. Escolha um PDF.
+3. Clique em pré-leitura/importar. A tela exibirá os itens candidatos, página de origem e indicação de leitura.
+4. Confira e corrija descrição, quantidade, unidade, preço e prazo. Desmarque os itens incorretos.
+5. Informe/confirme o fornecedor e clique em “Conferi — importar itens selecionados”.
+
+SEGURANÇA DOS DADOS
+- O endpoint /api/cotacoes/pdf/preview não grava cotações, materiais nem fornecedores.
+- O banco só é alterado após a confirmação na tela.
+- Para os layouts AVK e CONAUT há leitores específicos e validação de quantidade x preço unitário = total.
+- O rótulo de confiança é uma triagem explicável, não uma probabilidade estatística nem garantia de acerto.
+- Se não houver itens que passem na validação, a pré-leitura retorna erro e não usa o parser genérico para esses dois layouts conhecidos.
+- O parser genérico para outros fornecedores ainda pode exigir conferência cuidadosa. Não importe sem revisar os campos.
+
+TESTES EXECUTADOS NESTA ENTREGA
+- Compilação sintática do back.py: OK.
+- Verificação sintática do app.js (node --check): OK.
+- Teste de extração no PDF CONAUT 104189: identificou 1 item; quantidade 5, preço unitário R$ 19.055,52 e total R$ 95.277,60, com conferência matemática consistente.
+- Testes de layout AVK: reconheceu os itens tabulares em dois exemplos; um dos PDFs apresentou extração parcial (8 itens), portanto a revisão manual continua obrigatória.
+
+OBSERVAÇÃO
+Esta atualização não altera o schema do banco de dados. Faça backup antes de substituir os arquivos e teste primeiro com cópia do banco.

@@ -1813,64 +1813,114 @@ document.getElementById("btn-salvar-cotacao-manual").addEventListener("click", a
   }
 });
 
+let pdfPreviewState = null;
+function pdfEscape(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function renderPdfPreview(data) {
+  pdfPreviewState = data;
+  const panel = document.getElementById("pdf-preview-panel");
+  const itens = data.itens || [];
+  document.getElementById("pdf-preview-summary").textContent = `${data.arquivo || data.filename || "PDF"} • ${data.paginas} página(s) • ${itens.length} item(ns) candidato(s)`;
+  const meta = [
+    `Fornecedor sugerido: ${data.fornecedor_sugerido || "Não identificado"}`,
+    `CNPJ: ${data.cnpj || "Não identificado"}`,
+    `Proposta: ${data.numero_proposta || "Não identificada"}`,
+    `Data: ${data.data_cotacao_sugerida || "Não identificada"}`,
+    `Frete: ${data.frete_sugerido || "Não identificado"}`,
+    `OCR: ${data.paginas_ocr || 0} página(s)`
+  ];
+  document.getElementById("pdf-preview-meta").innerHTML = meta.map(x => `<span>${pdfEscape(x)}</span>`).join("");
+  document.getElementById("pdf-preview-rows").innerHTML = itens.map((it, i) => `
+    <tr data-index="${i}">
+      <td><input data-field="codigo" value="${pdfEscape(it.codigo)}" aria-label="Código"></td>
+      <td><input class="desc" data-field="descricao" value="${pdfEscape(it.descricao)}" aria-label="Descrição"></td>
+      <td><input data-field="quantidade" type="number" min="0.0001" step="any" value="${pdfEscape(it.quantidade)}" aria-label="Quantidade"></td>
+      <td><input data-field="unidade" value="${pdfEscape(it.unidade || "un")}" aria-label="Unidade"></td>
+      <td><input class="price" data-field="preco_unitario" value="${pdfEscape(Number(it.preco_unitario).toFixed(2))}" aria-label="Preço unitário"></td>
+      <td><input data-field="prazo_entrega" value="${pdfEscape(it.prazo_entrega)}" aria-label="Prazo"></td>
+      <td>${pdfEscape(it.pagina)}</td>
+      <td class="pdf-confidence ${pdfEscape(it.confianca)}">${pdfEscape(it.confianca)}${it.origem_leitura === "ocr" ? " • OCR" : ""}</td>
+      <td><input type="checkbox" data-field="incluir" ${it.revisar ? "" : "checked"} aria-label="Incluir item"></td>
+    </tr>`).join("");
+  const avisos = data.avisos || [];
+  document.getElementById("pdf-preview-warnings").textContent = avisos.length ? `Avisos de OCR: ${avisos.join(" | ")}` : "Confira especialmente os itens marcados com confiança média ou baixa. A classificação é indicativa, não uma garantia de acerto.";
+  panel.classList.remove("hidden");
+  panel.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function lerItensRevisadosPdf() {
+  return [...document.querySelectorAll("#pdf-preview-rows tr")].filter(tr => tr.querySelector('[data-field="incluir"]')?.checked).map(tr => {
+    const get = (f) => tr.querySelector(`[data-field="${f}"]`)?.value ?? "";
+    return { codigo:get("codigo"), descricao:get("descricao"), quantidade:Number(get("quantidade")), unidade:get("unidade") || "un", preco_unitario:Number(String(get("preco_unitario")).replace(/\./g,".").replace(",",".")), prazo_entrega:get("prazo_entrega") };
+  }).filter(it => it.descricao.trim() && Number.isFinite(it.quantidade) && it.quantidade > 0 && Number.isFinite(it.preco_unitario) && it.preco_unitario > 0);
+}
+
+document.getElementById("btn-cancelar-preview")?.addEventListener("click", () => {
+  pdfPreviewState = null;
+  document.getElementById("pdf-preview-panel")?.classList.add("hidden");
+  setFeedback("import-cot-feedback", "", "Pré-leitura cancelada. Nenhum dado foi gravado.");
+});
+
+document.getElementById("btn-confirmar-preview")?.addEventListener("click", async () => {
+  if (!pdfPreviewState) return;
+  const itens = lerItensRevisadosPdf();
+  if (!itens.length) { setFeedback("import-cot-feedback", "error", "Selecione ao menos um item válido para importar."); return; }
+  const btn = document.getElementById("btn-confirmar-preview");
+  btn.disabled = true;
+  const original = btn.textContent;
+  btn.textContent = "Importando itens conferidos...";
+  try {
+    const payloadJson = {
+      fornecedor: document.getElementById("forn-padrao-cotacao").value || pdfPreviewState.fornecedor_sugerido || "",
+      data_cotacao: document.getElementById("data-import-cotacao").value || pdfPreviewState.data_cotacao_sugerida || "",
+      frete: document.getElementById("frete-import-cotacao")?.value || pdfPreviewState.frete_sugerido || "",
+      itens
+    };
+    if (!payloadJson.fornecedor.trim()) throw new Error("Informe o fornecedor antes de importar.");
+    const blob = new Blob([JSON.stringify(payloadJson)], {type:"application/json"});
+    const b64 = await new Promise((resolve,reject) => { const r=new FileReader(); r.onload=()=>resolve(String(r.result).split(",")[1] || ""); r.onerror=()=>reject(new Error("Falha ao preparar os itens revisados.")); r.readAsDataURL(blob); });
+    const req = {
+      filename: `${pdfPreviewState.arquivo || "cotacao"}.json`, file_base64:b64,
+      processo: document.getElementById("proc-import-cotacao").value || pdfPreviewState.numero_proposta || pdfPreviewState.arquivo || "Cotação PDF",
+      data_cotacao: payloadJson.data_cotacao, fornecedor_padrao:payloadJson.fornecedor,
+      frete_padrao:payloadJson.frete, criar_materiais_faltantes:document.getElementById("criar-mat-faltantes").checked
+    };
+    const resp = await fetch(`${API_URL}/cotacoes/importar-json`, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(req)});
+    const data = await resp.json().catch(()=>({detail:`Erro HTTP ${resp.status}`}));
+    if (!resp.ok) throw new Error(data.detail || `Falha HTTP ${resp.status}`);
+    setFeedback("import-cot-feedback", "success", `✅ Cotação importada: <strong>${data.itens_inseridos}</strong> item(ns), <strong>${data.materiais_criados}</strong> material(is) novo(s).`);
+    document.getElementById("pdf-preview-panel").classList.add("hidden");
+    pdfPreviewState = null;
+    await carregarModuloCotacoes(); await carregarResumoEFiltros();
+  } catch(err) { setFeedback("import-cot-feedback", "error", `❌ ${pdfEscape(err.message)}`); }
+  finally { btn.disabled=false; btn.textContent=original; }
+});
+
 document.getElementById("form-import-cotacao").addEventListener("submit", async (e) => {
   e.preventDefault();
   const arq = document.getElementById("arq-cotacao").files[0];
   const btn = document.getElementById("btn-submit-import-cotacao");
-
-  if (!arq) {
-    setFeedback("import-cot-feedback", "error", "⚠️ Selecione um arquivo (.pdf, .xlsx, .xlsb, .xls, .csv, .txt ou .json) antes de importar.");
-    return;
-  }
-
-  const textoOrig = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = `<span class="spinner"></span> Lendo e processando arquivo...`;
-  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Lendo <strong>${arq.name}</strong> e extraindo itens, data e frete...</span>`);
-
+  if (!arq) { setFeedback("import-cot-feedback", "error", "⚠️ Selecione um arquivo antes de importar."); return; }
+  const textoOrig = btn.innerHTML; btn.disabled=true; btn.innerHTML=`<span class="spinner"></span> Lendo arquivo...`;
+  setFeedback("import-cot-feedback", "", `<span class="spinner"></span> <span>Processando <strong>${pdfEscape(arq.name)}</strong>...</span>`);
   try {
     const fileBase64 = await lerArquivoComoBase64(arq);
-    const payload = {
-      filename: arq.name,
-      file_base64: fileBase64,
-      processo: document.getElementById("proc-import-cotacao").value || "",
-      data_cotacao: document.getElementById("data-import-cotacao").value || "",
-      nome_aba: document.getElementById("nome-aba-cotacao").value || "",
-      fornecedor_padrao: document.getElementById("forn-padrao-cotacao").value || "",
-      frete_padrao: document.getElementById("frete-import-cotacao")?.value || "",
-      criar_materiais_faltantes: document.getElementById("criar-mat-faltantes").checked,
-    };
-
-    const resp = await fetch(`${API_URL}/cotacoes/importar-json`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const rawText = await resp.text();
-    let data = {};
-    try { data = JSON.parse(rawText); } catch { data = { detail: rawText || `Erro HTTP ${resp.status}` }; }
-
-    if (!resp.ok) {
-      const msgErro = Array.isArray(data.detail) ? data.detail.map((d) => d.msg).join("; ") : (data.detail || `Falha (HTTP ${resp.status})`);
-      setFeedback("import-cot-feedback", "error", `❌ <span>${msgErro}</span>`);
-      showToast("Erro ao importar cotação.");
-      return;
+    const payload = { filename:arq.name, file_base64:fileBase64, processo:document.getElementById("proc-import-cotacao").value||"", data_cotacao:document.getElementById("data-import-cotacao").value||"", nome_aba:document.getElementById("nome-aba-cotacao").value||"", fornecedor_padrao:document.getElementById("forn-padrao-cotacao").value||"", frete_padrao:document.getElementById("frete-import-cotacao")?.value||"", criar_materiais_faltantes:document.getElementById("criar-mat-faltantes").checked };
+    if (arq.name.toLowerCase().endsWith(".pdf")) {
+      const resp = await fetch(`${API_URL}/cotacoes/pdf/preview`, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      const data = await resp.json().catch(()=>({detail:`Erro HTTP ${resp.status}`}));
+      if (!resp.ok) throw new Error(data.detail || `Falha HTTP ${resp.status}`);
+      data.arquivo = arq.name; renderPdfPreview(data);
+      setFeedback("import-cot-feedback", "success", `Pré-leitura concluída: ${data.itens.length} item(ns) candidato(s). Nada foi salvo ainda.`);
+    } else {
+      const resp = await fetch(`${API_URL}/cotacoes/importar-json`, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      const data = await resp.json().catch(()=>({detail:`Erro HTTP ${resp.status}`}));
+      if (!resp.ok) throw new Error(data.detail || `Falha HTTP ${resp.status}`);
+      setFeedback("import-cot-feedback", "success", `✅ Processo <strong>${pdfEscape(data.processo)}</strong> importado. <strong>${data.itens_inseridos}</strong> proposta(s), <strong>${data.materiais_criados}</strong> material(is) novo(s).`);
+      await carregarModuloCotacoes(); await carregarResumoEFiltros();
     }
-
-    setFeedback(
-      "import-cot-feedback",
-      "success",
-      `✅ <span>Processo <strong>${data.processo}</strong> importado (${data.data_cotacao || "—"})${data.frete ? ` • Frete <strong>${data.frete}</strong>` : ""}! <strong>${data.itens_inseridos}</strong> proposta(s), <strong>${data.materiais_criados}</strong> novo(s) e <strong>${data.materiais_atualizados || 0}</strong> complementado(s).</span>`
-    );
-    showToast(`Cotação "${data.processo}" importada!`);
-    await carregarModuloCotacoes();
-    await carregarResumoEFiltros();
-  } catch (err) {
-    setFeedback("import-cot-feedback", "error", `❌ <span>${err.message}</span>`);
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = textoOrig;
-  }
+  } catch(err) { setFeedback("import-cot-feedback", "error", `❌ ${pdfEscape(err.message)}`); }
+  finally { btn.disabled=false; btn.innerHTML=textoOrig; }
 });
 
 document.getElementById("busca-gestao-mat").addEventListener("input", carregarGestaoMateriais);
