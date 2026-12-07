@@ -5,7 +5,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.4.0")
+app = FastAPI(title="Central de Cotações API", version="2.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -100,6 +100,56 @@ def _row_id(row: Any) -> Any:
     return row["id"]
 
 
+def _get_table_columns(conn, table_name: str) -> Set[str]:
+    cur = conn.cursor()
+    if IS_POSTGRES:
+        cur.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = %s
+            """,
+            (table_name,),
+        )
+        return {r[0] for r in cur.fetchall()}
+    cur.execute(f"PRAGMA table_info({table_name})")
+    return {r["name"] for r in cur.fetchall()}
+
+
+def _insert_dynamic(conn, table: str, values: Dict[str, Any], return_id: bool = True) -> Any:
+    cols_existentes = _get_table_columns(conn, table)
+    filtrados = {k: v for k, v in values.items() if k in cols_existentes}
+    if not filtrados:
+        raise RuntimeError(f"Nenhuma coluna válida encontrada para inserir em '{table}'.")
+
+    col_names = list(filtrados.keys())
+    placeholders = ", ".join(["?"] * len(col_names))
+    sql = f"INSERT INTO {table} ({', '.join(col_names)}) VALUES ({placeholders})"
+    if IS_POSTGRES and return_id and "id" in cols_existentes:
+        sql += " RETURNING id"
+
+    cur = conn.cursor()
+    cur.execute(_sql(sql), tuple(filtrados[c] for c in col_names))
+    if not return_id:
+        return None
+    if IS_POSTGRES and "id" in cols_existentes:
+        row = cur.fetchone()
+        return row[0] if row else None
+    return cur.lastrowid
+
+
+def _update_dynamic(conn, table: str, record_id: Any, values: Dict[str, Any]) -> None:
+    cols_existentes = _get_table_columns(conn, table)
+    filtrados = {k: v for k, v in values.items() if k in cols_existentes and k != "id"}
+    if not filtrados:
+        return
+
+    assignments = ", ".join([f"{k} = ?" for k in filtrados.keys()])
+    sql = f"UPDATE {table} SET {assignments} WHERE id = ?"
+    cur = conn.cursor()
+    cur.execute(_sql(sql), tuple(filtrados.values()) + (record_id,))
+
+
 def _init_db() -> None:
     conn = _get_conn()
     try:
@@ -110,10 +160,23 @@ def _init_db() -> None:
                 CREATE TABLE IF NOT EXISTS materiais (
                     id SERIAL PRIMARY KEY,
                     codigo TEXT,
-                    nome TEXT NOT NULL,
+                    nome TEXT,
+                    descricao TEXT NOT NULL DEFAULT '',
                     unidade TEXT DEFAULT 'UN',
+                    categoria TEXT,
                     grupo_tecnico TEXT,
                     especificacao TEXT,
+                    dn TEXT,
+                    pn TEXT,
+                    de TEXT,
+                    fabricante TEXT,
+                    modelo TEXT,
+                    material_fabricacao TEXT,
+                    tipo_conexao TEXT,
+                    acionamento TEXT,
+                    aplicacao TEXT,
+                    descricao_tecnica TEXT,
+                    status TEXT DEFAULT 'Em revisão',
                     criado_em TEXT
                 )
                 """
@@ -122,10 +185,15 @@ def _init_db() -> None:
                 """
                 CREATE TABLE IF NOT EXISTS fornecedores (
                     id SERIAL PRIMARY KEY,
-                    nome TEXT NOT NULL,
+                    nome TEXT,
+                    razao_social TEXT NOT NULL DEFAULT '',
+                    nome_fantasia TEXT,
                     cnpj TEXT,
+                    contato TEXT,
                     email TEXT,
                     telefone TEXT,
+                    site TEXT,
+                    observacoes TEXT,
                     criado_em TEXT
                 )
                 """
@@ -148,9 +216,11 @@ def _init_db() -> None:
                 CREATE TABLE IF NOT EXISTS cotacoes (
                     id SERIAL PRIMARY KEY,
                     numero TEXT,
+                    processo TEXT,
                     fornecedor_id INTEGER,
                     fornecedor_nome TEXT,
                     data_emissao TEXT,
+                    data_cotacao TEXT,
                     status TEXT DEFAULT 'Importada',
                     observacoes TEXT,
                     valor_total DOUBLE PRECISION DEFAULT 0,
@@ -166,6 +236,7 @@ def _init_db() -> None:
                     id SERIAL PRIMARY KEY,
                     cotacao_id INTEGER NOT NULL,
                     material_id INTEGER,
+                    fornecedor_id INTEGER,
                     descricao TEXT NOT NULL,
                     fabricante TEXT,
                     modelo TEXT,
@@ -176,7 +247,10 @@ def _init_db() -> None:
                     quantidade DOUBLE PRECISION DEFAULT 1,
                     unidade TEXT DEFAULT 'UN',
                     valor_unitario DOUBLE PRECISION DEFAULT 0,
+                    preco_unitario DOUBLE PRECISION DEFAULT 0,
                     valor_total DOUBLE PRECISION DEFAULT 0,
+                    prazo_entrega TEXT,
+                    observacoes TEXT,
                     grupo_tecnico TEXT
                 )
                 """
@@ -187,10 +261,23 @@ def _init_db() -> None:
                 CREATE TABLE IF NOT EXISTS materiais (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     codigo TEXT,
-                    nome TEXT NOT NULL,
+                    nome TEXT,
+                    descricao TEXT NOT NULL DEFAULT '',
                     unidade TEXT DEFAULT 'UN',
+                    categoria TEXT,
                     grupo_tecnico TEXT,
                     especificacao TEXT,
+                    dn TEXT,
+                    pn TEXT,
+                    de TEXT,
+                    fabricante TEXT,
+                    modelo TEXT,
+                    material_fabricacao TEXT,
+                    tipo_conexao TEXT,
+                    acionamento TEXT,
+                    aplicacao TEXT,
+                    descricao_tecnica TEXT,
+                    status TEXT DEFAULT 'Em revisão',
                     criado_em TEXT
                 )
                 """
@@ -199,10 +286,15 @@ def _init_db() -> None:
                 """
                 CREATE TABLE IF NOT EXISTS fornecedores (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    nome TEXT NOT NULL,
+                    nome TEXT,
+                    razao_social TEXT NOT NULL DEFAULT '',
+                    nome_fantasia TEXT,
                     cnpj TEXT,
+                    contato TEXT,
                     email TEXT,
                     telefone TEXT,
+                    site TEXT,
+                    observacoes TEXT,
                     criado_em TEXT
                 )
                 """
@@ -225,9 +317,11 @@ def _init_db() -> None:
                 CREATE TABLE IF NOT EXISTS cotacoes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     numero TEXT,
+                    processo TEXT,
                     fornecedor_id INTEGER,
                     fornecedor_nome TEXT,
                     data_emissao TEXT,
+                    data_cotacao TEXT,
                     status TEXT DEFAULT 'Importada',
                     observacoes TEXT,
                     valor_total REAL DEFAULT 0,
@@ -243,6 +337,7 @@ def _init_db() -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     cotacao_id INTEGER NOT NULL,
                     material_id INTEGER,
+                    fornecedor_id INTEGER,
                     descricao TEXT NOT NULL,
                     fabricante TEXT,
                     modelo TEXT,
@@ -253,17 +348,63 @@ def _init_db() -> None:
                     quantidade REAL DEFAULT 1,
                     unidade TEXT DEFAULT 'UN',
                     valor_unitario REAL DEFAULT 0,
+                    preco_unitario REAL DEFAULT 0,
                     valor_total REAL DEFAULT 0,
+                    prazo_entrega TEXT,
+                    observacoes TEXT,
                     grupo_tecnico TEXT
                 )
                 """
             )
 
         migrations = [
+            "ALTER TABLE materiais ADD COLUMN nome TEXT",
+            "ALTER TABLE materiais ADD COLUMN descricao TEXT DEFAULT ''",
+            "ALTER TABLE materiais ADD COLUMN unidade TEXT DEFAULT 'UN'",
+            "ALTER TABLE materiais ADD COLUMN categoria TEXT",
             "ALTER TABLE materiais ADD COLUMN grupo_tecnico TEXT",
             "ALTER TABLE materiais ADD COLUMN especificacao TEXT",
+            "ALTER TABLE materiais ADD COLUMN dn TEXT",
+            "ALTER TABLE materiais ADD COLUMN pn TEXT",
+            "ALTER TABLE materiais ADD COLUMN de TEXT",
+            "ALTER TABLE materiais ADD COLUMN fabricante TEXT",
+            "ALTER TABLE materiais ADD COLUMN modelo TEXT",
+            "ALTER TABLE materiais ADD COLUMN material_fabricacao TEXT",
+            "ALTER TABLE materiais ADD COLUMN tipo_conexao TEXT",
+            "ALTER TABLE materiais ADD COLUMN acionamento TEXT",
+            "ALTER TABLE materiais ADD COLUMN aplicacao TEXT",
+            "ALTER TABLE materiais ADD COLUMN descricao_tecnica TEXT",
+            "ALTER TABLE materiais ADD COLUMN status TEXT DEFAULT 'Em revisão'",
+            "ALTER TABLE materiais ADD COLUMN criado_em TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN nome TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN razao_social TEXT DEFAULT ''",
+            "ALTER TABLE fornecedores ADD COLUMN nome_fantasia TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN cnpj TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN contato TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN email TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN telefone TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN site TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN observacoes TEXT",
+            "ALTER TABLE fornecedores ADD COLUMN criado_em TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN numero TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN processo TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN fornecedor_id INTEGER",
+            "ALTER TABLE cotacoes ADD COLUMN fornecedor_nome TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN data_emissao TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN data_cotacao TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN status TEXT DEFAULT 'Importada'",
+            "ALTER TABLE cotacoes ADD COLUMN observacoes TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN valor_total REAL DEFAULT 0",
             "ALTER TABLE cotacoes ADD COLUMN hash_arquivo TEXT",
             "ALTER TABLE cotacoes ADD COLUMN nome_arquivo TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN criado_em TEXT",
+            "ALTER TABLE cotacao_itens ADD COLUMN fornecedor_id INTEGER",
+            "ALTER TABLE cotacao_itens ADD COLUMN descricao TEXT",
+            "ALTER TABLE cotacao_itens ADD COLUMN valor_unitario REAL DEFAULT 0",
+            "ALTER TABLE cotacao_itens ADD COLUMN preco_unitario REAL DEFAULT 0",
+            "ALTER TABLE cotacao_itens ADD COLUMN valor_total REAL DEFAULT 0",
+            "ALTER TABLE cotacao_itens ADD COLUMN prazo_entrega TEXT",
+            "ALTER TABLE cotacao_itens ADD COLUMN observacoes TEXT",
             "ALTER TABLE cotacao_itens ADD COLUMN de TEXT",
             "ALTER TABLE cotacao_itens ADD COLUMN grupo_tecnico TEXT",
         ]
@@ -282,19 +423,152 @@ def _init_db() -> None:
 _init_db()
 
 
+def _normalizar_material(row: Dict[str, Any]) -> Dict[str, Any]:
+    nome_val = (row.get("nome") or row.get("descricao") or "").strip()
+    desc_val = (row.get("descricao") or row.get("nome") or "").strip()
+    cat_val = (row.get("categoria") or row.get("grupo_tecnico") or "").strip() or None
+    grupo_val = (row.get("grupo_tecnico") or row.get("categoria") or "").strip() or None
+
+    unidade_raw = (row.get("unidade") or "").strip()
+    if not unidade_raw and row.get("descricao_tecnica"):
+        m_un = re.search(r"Unidade base:\s*([A-Za-z0-9%]+)", str(row["descricao_tecnica"]), re.IGNORECASE)
+        if m_un:
+            unidade_raw = m_un.group(1).strip()
+
+    status_raw = (row.get("status") or "").strip()
+    if not status_raw or "revis" in status_raw.lower() and "√" in status_raw:
+        status_final = "Em revisão"
+    else:
+        status_final = status_raw
+
+    out = dict(row)
+    out["nome"] = nome_val
+    out["descricao"] = desc_val
+    out["unidade"] = unidade_raw or "UN"
+    out["categoria"] = cat_val
+    out["grupo_tecnico"] = grupo_val
+    out["status"] = status_final
+    return out
+
+
+def _normalizar_fornecedor(row: Dict[str, Any]) -> Dict[str, Any]:
+    razao = (row.get("razao_social") or row.get("nome") or row.get("nome_fantasia") or "").strip()
+    nome_exibicao = (row.get("nome") or row.get("razao_social") or row.get("nome_fantasia") or "").strip()
+    out = dict(row)
+    out["nome"] = nome_exibicao
+    out["razao_social"] = razao
+    return out
+
+
+def _normalizar_cotacao(row: Dict[str, Any], itens_cotacao: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    numero = (row.get("numero") or row.get("processo") or "").strip()
+    processo = (row.get("processo") or row.get("numero") or "").strip()
+    data_emissao = (row.get("data_emissao") or row.get("data_cotacao") or "").strip()
+    data_cotacao = (row.get("data_cotacao") or row.get("data_emissao") or "").strip()
+
+    fornecedor_nome = (row.get("fornecedor_nome") or "").strip()
+    if not fornecedor_nome and itens_cotacao:
+        for it in itens_cotacao:
+            if it.get("fornecedor_nome"):
+                fornecedor_nome = str(it["fornecedor_nome"]).strip()
+                break
+
+    valor_total_col = float(row.get("valor_total") or 0.0)
+    if valor_total_col <= 0 and itens_cotacao:
+        valor_total_col = round(
+            sum(float(i.get("valor_total") or (float(i.get("quantidade") or 1) * float(i.get("valor_unitario") or i.get("preco_unitario") or 0))) for i in itens_cotacao),
+            2,
+        )
+
+    out = dict(row)
+    out["numero"] = numero or f"COT-{row.get('id')}"
+    out["processo"] = processo or out["numero"]
+    out["data_emissao"] = data_emissao
+    out["data_cotacao"] = data_cotacao
+    out["fornecedor_nome"] = fornecedor_nome or "Fornecedor não informado"
+    out["valor_total"] = round(valor_total_col, 2)
+    out["status"] = (row.get("status") or "Importada").strip()
+    return out
+
+
+def _normalizar_item_cotacao(row: Dict[str, Any], mat_map: Dict[int, Dict[str, Any]], forn_map: Dict[int, Dict[str, Any]], cot_map: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
+    mat_id = row.get("material_id")
+    forn_id = row.get("fornecedor_id")
+    cot_id = row.get("cotacao_id")
+
+    mat_obj = mat_map.get(int(mat_id)) if mat_id is not None else None
+    cot_obj = cot_map.get(int(cot_id)) if cot_id is not None else None
+    forn_obj = forn_map.get(int(forn_id)) if forn_id is not None else None
+
+    forn_nome = (
+        row.get("fornecedor_nome")
+        or (forn_obj.get("nome") if forn_obj else None)
+        or (cot_obj.get("fornecedor_nome") if cot_obj else None)
+        or "Fornecedor não informado"
+    )
+
+    qtd = float(row.get("quantidade") or 1.0)
+    if qtd <= 0:
+        qtd = 1.0
+
+    v_unit = float(row.get("valor_unitario") or row.get("preco_unitario") or 0.0)
+    v_total = float(row.get("valor_total") or 0.0)
+    if v_total <= 0 and v_unit > 0:
+        v_total = round(qtd * v_unit, 4)
+    elif v_unit <= 0 and v_total > 0 and qtd > 0:
+        v_unit = round(v_total / qtd, 4)
+
+    desc = (
+        (row.get("descricao") or "").strip()
+        or (mat_obj.get("nome") if mat_obj else "")
+        or (mat_obj.get("descricao") if mat_obj else "")
+        or f"Item #{row.get('id')}"
+    )
+
+    out = dict(row)
+    out["descricao"] = desc
+    out["quantidade"] = qtd
+    out["unidade"] = (row.get("unidade") or (mat_obj.get("unidade") if mat_obj else "UN") or "UN").strip()
+    out["valor_unitario"] = round(v_unit, 4)
+    out["preco_unitario"] = round(v_unit, 4)
+    out["valor_total"] = round(v_total, 2)
+    out["fornecedor_nome"] = forn_nome
+    out["cotacao_numero"] = row.get("cotacao_numero") or (cot_obj.get("numero") if cot_obj else f"#{cot_id}")
+    out["data_emissao"] = row.get("data_emissao") or (cot_obj.get("data_emissao") if cot_obj else "")
+    return out
+
+
 class MaterialIn(BaseModel):
     codigo: Optional[str] = None
-    nome: str
+    nome: Optional[str] = None
+    descricao: Optional[str] = None
     unidade: str = "UN"
+    categoria: Optional[str] = None
     grupo_tecnico: Optional[str] = None
     especificacao: Optional[str] = None
+    dn: Optional[str] = None
+    pn: Optional[str] = None
+    de: Optional[str] = None
+    fabricante: Optional[str] = None
+    modelo: Optional[str] = None
+    material_fabricacao: Optional[str] = None
+    tipo_conexao: Optional[str] = None
+    acionamento: Optional[str] = None
+    aplicacao: Optional[str] = None
+    descricao_tecnica: Optional[str] = None
+    status: Optional[str] = "Em revisão"
 
 
 class FornecedorIn(BaseModel):
-    nome: str
+    nome: Optional[str] = None
+    razao_social: Optional[str] = None
+    nome_fantasia: Optional[str] = None
     cnpj: Optional[str] = None
+    contato: Optional[str] = None
     email: Optional[str] = None
     telefone: Optional[str] = None
+    site: Optional[str] = None
+    observacoes: Optional[str] = None
 
 
 class VinculoIn(BaseModel):
@@ -308,12 +582,15 @@ class VinculoIn(BaseModel):
 class CabecalhoCotacao(BaseModel):
     fornecedor: Optional[str] = ""
     numero: Optional[str] = ""
+    processo: Optional[str] = ""
     data_emissao: Optional[str] = ""
+    data_cotacao: Optional[str] = ""
     observacoes: Optional[str] = ""
 
 
 class ItemImportacao(BaseModel):
     material_id: Optional[int] = None
+    fornecedor_id: Optional[int] = None
     criar_novo_material: bool = False
     aprovado_revisado: bool = False
     descricao: str
@@ -325,8 +602,11 @@ class ItemImportacao(BaseModel):
     pn: Optional[str] = None
     quantidade: float = 1.0
     unidade: str = "UN"
-    valor_unitario: float = 0.0
+    valor_unitario: Optional[float] = None
+    preco_unitario: Optional[float] = None
     valor_total: float = 0.0
+    prazo_entrega: Optional[str] = None
+    observacoes: Optional[str] = None
     grupo_tecnico: Optional[str] = None
 
 
@@ -664,7 +944,7 @@ def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List
         grupo_incompativel = False
 
         for m in materiais:
-            nome_m = (m.get("nome") or "").lower()
+            nome_m = (m.get("nome") or m.get("descricao") or "").lower()
             spec_m = (m.get("especificacao") or "").lower()
             alvo = f"{nome_m} {spec_m}".strip()
             grupo_m = m.get("grupo_tecnico") or classificar_grupo_tecnico(alvo)
@@ -696,33 +976,49 @@ def _verificar_duplicidade(
     fornecedor: Optional[str],
 ) -> Tuple[bool, Optional[str]]:
     cur = conn.cursor()
-    if hash_arquivo:
-        cur.execute(
-            _sql("SELECT id, numero, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"),
-            (hash_arquivo,),
-        )
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        if rows:
-            r = rows[0]
-            return True, f"Ficheiro já importado na cotação #{r['id']} ({r.get('numero') or 'sem número'})."
+    cols = _get_table_columns(conn, "cotacoes")
 
-    if numero and fornecedor:
-        cur.execute(
-            _sql(
-                """
-                SELECT id, numero, fornecedor_nome
-                FROM cotacoes
-                WHERE LOWER(TRIM(numero)) = LOWER(TRIM(?))
-                  AND LOWER(TRIM(fornecedor_nome)) = LOWER(TRIM(?))
-                LIMIT 1
-                """
-            ),
-            (numero, fornecedor),
-        )
-        rows = _rows_to_dicts(cur, cur.fetchall())
+    if hash_arquivo:
+        if "hash_arquivo" in cols and "arquivo_hash" in cols:
+            cur.execute(
+                _sql("SELECT id, numero, processo, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? OR arquivo_hash = ? LIMIT 1"),
+                (hash_arquivo, hash_arquivo),
+            )
+        elif "hash_arquivo" in cols:
+            cur.execute(
+                _sql("SELECT id, numero, processo, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"),
+                (hash_arquivo,),
+            )
+        elif "arquivo_hash" in cols:
+            cur.execute(
+                _sql("SELECT id, processo, fornecedor_nome FROM cotacoes WHERE arquivo_hash = ? LIMIT 1"),
+                (hash_arquivo,),
+            )
+        rows = _rows_to_dicts(cur, cur.fetchall()) if ("hash_arquivo" in cols or "arquivo_hash" in cols) else []
         if rows:
             r = rows[0]
-            return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{r.get('numero')}' (ID #{r['id']})."
+            num_ex = r.get("numero") or r.get("processo") or "sem número"
+            return True, f"Ficheiro já importado na cotação #{r['id']} ({num_ex})."
+
+    if numero and fornecedor and "fornecedor_nome" in cols:
+        num_col = "numero" if "numero" in cols else ("processo" if "processo" in cols else None)
+        if num_col:
+            cur.execute(
+                _sql(
+                    f"""
+                    SELECT id, {num_col} AS num_ref, fornecedor_nome
+                    FROM cotacoes
+                    WHERE LOWER(TRIM({num_col})) = LOWER(TRIM(?))
+                      AND LOWER(TRIM(fornecedor_nome)) = LOWER(TRIM(?))
+                    LIMIT 1
+                    """
+                ),
+                (numero, fornecedor),
+            )
+            rows = _rows_to_dicts(cur, cur.fetchall())
+            if rows:
+                r = rows[0]
+                return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{r.get('num_ref')}' (ID #{r['id']})."
 
     return False, None
 
@@ -732,104 +1028,135 @@ def listar_materiais(q: Optional[str] = None):
     conn = _get_conn()
     try:
         cur = conn.cursor()
+        cols = _get_table_columns(conn, "materiais")
         if q and q.strip():
             like = f"%{q.strip()}%"
             op = "ILIKE" if IS_POSTGRES else "LIKE"
-            cur.execute(
-                _sql(
-                    f"""
-                    SELECT * FROM materiais
-                    WHERE codigo {op} ? OR nome {op} ? OR especificacao {op} ?
-                    ORDER BY id DESC
-                    """
-                ),
-                (like, like, like),
-            )
+            campos = [c for c in ["codigo", "nome", "descricao", "especificacao", "categoria", "grupo_tecnico", "dn", "fabricante"] if c in cols]
+            where_sql = " OR ".join([f"{c} {op} ?" for c in campos])
+            cur.execute(_sql(f"SELECT * FROM materiais WHERE {where_sql} ORDER BY id DESC"), tuple([like] * len(campos)))
         else:
             cur.execute("SELECT * FROM materiais ORDER BY id DESC")
-        return _rows_to_dicts(cur, cur.fetchall())
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return [_normalizar_material(r) for r in rows]
     finally:
         conn.close()
 
 
 @app.post("/api/materiais")
 def criar_material(payload: MaterialIn):
+    texto_nome = (payload.nome or payload.descricao or "").strip()
+    if not texto_nome:
+        raise HTTPException(status_code=400, detail="Informe o nome ou descrição do material.")
+
     conn = _get_conn()
     try:
-        cur = conn.cursor()
-        grupo = payload.grupo_tecnico or classificar_grupo_tecnico(f"{payload.nome} {payload.especificacao or ''}")
-        agora = _now_iso()
-        if IS_POSTGRES:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    RETURNING *
-                    """
-                ),
-                (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, agora),
-            )
-            row = cur.fetchone()
-            conn.commit()
-            return _rows_to_dicts(cur, [row])[0]
-
-        cur.execute(
-            _sql(
-                """
-                INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """
-            ),
-            (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, agora),
+        grupo = payload.grupo_tecnico or payload.categoria or classificar_grupo_tecnico(
+            f"{texto_nome} {payload.especificacao or ''} {payload.descricao_tecnica or ''}"
         )
-        novo_id = cur.lastrowid
+        cat = payload.categoria or payload.grupo_tecnico or grupo
+        agora = _now_iso()
+
+        novo_id = _insert_dynamic(
+            conn,
+            "materiais",
+            {
+                "codigo": (payload.codigo or "").strip() or None,
+                "nome": texto_nome,
+                "descricao": (payload.descricao or texto_nome).strip(),
+                "unidade": (payload.unidade or "UN").strip() or "UN",
+                "categoria": cat,
+                "grupo_tecnico": grupo,
+                "especificacao": (payload.especificacao or "").strip() or None,
+                "dn": (payload.dn or "").strip() or None,
+                "pn": (payload.pn or "").strip() or None,
+                "de": (payload.de or "").strip() or None,
+                "fabricante": (payload.fabricante or "").strip() or None,
+                "modelo": (payload.modelo or "").strip() or None,
+                "material_fabricacao": (payload.material_fabricacao or "").strip() or None,
+                "tipo_conexao": (payload.tipo_conexao or "").strip() or None,
+                "acionamento": (payload.acionamento or "").strip() or None,
+                "aplicacao": (payload.aplicacao or "").strip() or None,
+                "descricao_tecnica": (payload.descricao_tecnica or "").strip() or None,
+                "status": (payload.status or "Em revisão").strip() or "Em revisão",
+                "criado_em": agora,
+            },
+            return_id=True,
+        )
         conn.commit()
-        cur.execute("SELECT * FROM materiais WHERE id = ?", (novo_id,))
-        return dict(cur.fetchone())
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM materiais WHERE id = ?"), (novo_id,))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return _normalizar_material(rows[0]) if rows else {"id": novo_id, "nome": texto_nome, "descricao": texto_nome}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao criar material: {exc}") from exc
     finally:
         conn.close()
 
 
 @app.put("/api/materiais/{material_id}")
 def atualizar_material(material_id: int, payload: MaterialIn):
+    texto_nome = (payload.nome or payload.descricao or "").strip()
+    if not texto_nome:
+        raise HTTPException(status_code=400, detail="Informe o nome ou descrição do material.")
+
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cur.execute(_sql("SELECT id FROM materiais WHERE id = ?"), (material_id,))
-        if not cur.fetchone():
+        cur.execute(_sql("SELECT * FROM materiais WHERE id = ?"), (material_id,))
+        atual_rows = _rows_to_dicts(cur, cur.fetchall())
+        if not atual_rows:
             raise HTTPException(status_code=404, detail="Material não encontrado.")
+        atual = atual_rows[0]
 
-        grupo = payload.grupo_tecnico or classificar_grupo_tecnico(f"{payload.nome} {payload.especificacao or ''}")
-        if IS_POSTGRES:
-            cur.execute(
-                _sql(
-                    """
-                    UPDATE materiais
-                    SET codigo = ?, nome = ?, unidade = ?, grupo_tecnico = ?, especificacao = ?
-                    WHERE id = ?
-                    RETURNING *
-                    """
+        grupo = payload.grupo_tecnico or payload.categoria or atual.get("grupo_tecnico") or classificar_grupo_tecnico(
+            f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''}"
+        )
+        cat = payload.categoria or payload.grupo_tecnico or atual.get("categoria") or grupo
+
+        _update_dynamic(
+            conn,
+            "materiais",
+            material_id,
+            {
+                "codigo": (payload.codigo or "").strip() or atual.get("codigo"),
+                "nome": texto_nome,
+                "descricao": (payload.descricao or texto_nome).strip(),
+                "unidade": (payload.unidade or "").strip() or atual.get("unidade") or "UN",
+                "categoria": cat,
+                "grupo_tecnico": grupo,
+                "especificacao": payload.especificacao if payload.especificacao is not None else atual.get("especificacao"),
+                "dn": payload.dn if payload.dn is not None else atual.get("dn"),
+                "pn": payload.pn if payload.pn is not None else atual.get("pn"),
+                "de": payload.de if payload.de is not None else atual.get("de"),
+                "fabricante": payload.fabricante if payload.fabricante is not None else atual.get("fabricante"),
+                "modelo": payload.modelo if payload.modelo is not None else atual.get("modelo"),
+                "material_fabricacao": (
+                    payload.material_fabricacao if payload.material_fabricacao is not None else atual.get("material_fabricacao")
                 ),
-                (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, material_id),
-            )
-            row = cur.fetchone()
-            conn.commit()
-            return _rows_to_dicts(cur, [row])[0]
-
-        cur.execute(
-            _sql(
-                """
-                UPDATE materiais
-                SET codigo = ?, nome = ?, unidade = ?, grupo_tecnico = ?, especificacao = ?
-                WHERE id = ?
-                """
-            ),
-            (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, material_id),
+                "tipo_conexao": payload.tipo_conexao if payload.tipo_conexao is not None else atual.get("tipo_conexao"),
+                "acionamento": payload.acionamento if payload.acionamento is not None else atual.get("acionamento"),
+                "aplicacao": payload.aplicacao if payload.aplicacao is not None else atual.get("aplicacao"),
+                "descricao_tecnica": (
+                    payload.descricao_tecnica if payload.descricao_tecnica is not None else atual.get("descricao_tecnica")
+                ),
+                "status": (payload.status or "").strip() or atual.get("status") or "Em revisão",
+            },
         )
         conn.commit()
-        cur.execute("SELECT * FROM materiais WHERE id = ?", (material_id,))
-        return dict(cur.fetchone())
+        cur.execute(_sql("SELECT * FROM materiais WHERE id = ?"), (material_id,))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return _normalizar_material(rows[0]) if rows else {"id": material_id, "nome": texto_nome}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao atualizar material: {exc}") from exc
     finally:
         conn.close()
 
@@ -899,7 +1226,6 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                     item.get("codigo")
                     or item.get("código")
                     or item.get("cod")
-                    or item.get("id")
                     or ""
                 ).strip()
                 or None
@@ -919,6 +1245,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                 str(item.get("grupo_tecnico") or item.get("grupo") or item.get("categoria") or "").strip()
                 or classificar_grupo_tecnico(f"{nome_final} {spec_final or ''}")
             )
+            cat_final = str(item.get("categoria") or grupo_final or "").strip() or None
 
             existente = None
             if codigo_final:
@@ -932,7 +1259,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
 
             if not existente:
                 cur.execute(
-                    _sql("SELECT id FROM materiais WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1"),
+                    _sql("SELECT id FROM materiais WHERE LOWER(TRIM(COALESCE(nome, descricao))) = LOWER(TRIM(?)) LIMIT 1"),
                     (nome_final,),
                 )
                 row = cur.fetchone()
@@ -941,26 +1268,36 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
 
             if existente:
                 if atualizar_existentes:
-                    cur.execute(
-                        _sql(
-                            """
-                            UPDATE materiais
-                            SET nome = ?, unidade = ?, grupo_tecnico = ?, especificacao = ?
-                            WHERE id = ?
-                            """
-                        ),
-                        (nome_final, unidade_final, grupo_final, spec_final, existente),
+                    _update_dynamic(
+                        conn,
+                        "materiais",
+                        existente,
+                        {
+                            "nome": nome_final,
+                            "descricao": nome_final,
+                            "unidade": unidade_final,
+                            "categoria": cat_final,
+                            "grupo_tecnico": grupo_final,
+                            "especificacao": spec_final,
+                        },
                     )
                     atualizados += 1
             else:
-                cur.execute(
-                    _sql(
-                        """
-                        INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """
-                    ),
-                    (codigo_final, nome_final, unidade_final, grupo_final, spec_final, agora),
+                _insert_dynamic(
+                    conn,
+                    "materiais",
+                    {
+                        "codigo": codigo_final,
+                        "nome": nome_final,
+                        "descricao": nome_final,
+                        "unidade": unidade_final,
+                        "categoria": cat_final,
+                        "grupo_tecnico": grupo_final,
+                        "especificacao": spec_final,
+                        "status": "Em revisão",
+                        "criado_em": agora,
+                    },
+                    return_id=False,
                 )
                 inseridos += 1
 
@@ -999,102 +1336,105 @@ def listar_fornecedores(q: Optional[str] = None):
     conn = _get_conn()
     try:
         cur = conn.cursor()
+        cols = _get_table_columns(conn, "fornecedores")
         if q and q.strip():
             like = f"%{q.strip()}%"
             op = "ILIKE" if IS_POSTGRES else "LIKE"
-            cur.execute(
-                _sql(
-                    f"""
-                    SELECT * FROM fornecedores
-                    WHERE nome {op} ? OR cnpj {op} ? OR email {op} ?
-                    ORDER BY id DESC
-                    """
-                ),
-                (like, like, like),
-            )
+            campos = [c for c in ["nome", "razao_social", "nome_fantasia", "cnpj", "email", "telefone"] if c in cols]
+            where_sql = " OR ".join([f"{c} {op} ?" for c in campos])
+            cur.execute(_sql(f"SELECT * FROM fornecedores WHERE {where_sql} ORDER BY id DESC"), tuple([like] * len(campos)))
         else:
             cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
-        return _rows_to_dicts(cur, cur.fetchall())
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return [_normalizar_fornecedor(r) for r in rows]
     finally:
         conn.close()
 
 
 @app.post("/api/fornecedores")
 def criar_fornecedor(payload: FornecedorIn):
+    razao_val = (payload.razao_social or payload.nome or payload.nome_fantasia or "").strip()
+    if not razao_val:
+        raise HTTPException(status_code=400, detail="Informe a razão social ou nome do fornecedor.")
+
+    nome_val = (payload.nome or razao_val).strip()
     conn = _get_conn()
     try:
-        cur = conn.cursor()
         agora = _now_iso()
-        if IS_POSTGRES:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO fornecedores (nome, cnpj, email, telefone, criado_em)
-                    VALUES (?, ?, ?, ?, ?)
-                    RETURNING *
-                    """
-                ),
-                (payload.nome, payload.cnpj, payload.email, payload.telefone, agora),
-            )
-            row = cur.fetchone()
-            conn.commit()
-            return _rows_to_dicts(cur, [row])[0]
-
-        cur.execute(
-            _sql(
-                """
-                INSERT INTO fornecedores (nome, cnpj, email, telefone, criado_em)
-                VALUES (?, ?, ?, ?, ?)
-                """
-            ),
-            (payload.nome, payload.cnpj, payload.email, payload.telefone, agora),
+        novo_id = _insert_dynamic(
+            conn,
+            "fornecedores",
+            {
+                "nome": nome_val,
+                "razao_social": razao_val,
+                "nome_fantasia": (payload.nome_fantasia or "").strip() or None,
+                "cnpj": (payload.cnpj or "").strip() or None,
+                "contato": (payload.contato or "").strip() or None,
+                "email": (payload.email or "").strip() or None,
+                "telefone": (payload.telefone or "").strip() or None,
+                "site": (payload.site or "").strip() or None,
+                "observacoes": (payload.observacoes or "").strip() or None,
+                "criado_em": agora,
+            },
+            return_id=True,
         )
-        novo_id = cur.lastrowid
         conn.commit()
-        cur.execute("SELECT * FROM fornecedores WHERE id = ?", (novo_id,))
-        return dict(cur.fetchone())
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM fornecedores WHERE id = ?"), (novo_id,))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return _normalizar_fornecedor(rows[0]) if rows else {"id": novo_id, "nome": nome_val, "razao_social": razao_val}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao criar fornecedor: {exc}") from exc
     finally:
         conn.close()
 
 
 @app.put("/api/fornecedores/{fornecedor_id}")
 def atualizar_fornecedor(fornecedor_id: int, payload: FornecedorIn):
+    razao_val = (payload.razao_social or payload.nome or payload.nome_fantasia or "").strip()
+    if not razao_val:
+        raise HTTPException(status_code=400, detail="Informe o nome ou razão social do fornecedor.")
+
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cur.execute(_sql("SELECT id FROM fornecedores WHERE id = ?"), (fornecedor_id,))
-        if not cur.fetchone():
+        cur.execute(_sql("SELECT * FROM fornecedores WHERE id = ?"), (fornecedor_id,))
+        atual_rows = _rows_to_dicts(cur, cur.fetchall())
+        if not atual_rows:
             raise HTTPException(status_code=404, detail="Fornecedor não encontrado.")
+        atual = atual_rows[0]
 
-        if IS_POSTGRES:
-            cur.execute(
-                _sql(
-                    """
-                    UPDATE fornecedores
-                    SET nome = ?, cnpj = ?, email = ?, telefone = ?
-                    WHERE id = ?
-                    RETURNING *
-                    """
-                ),
-                (payload.nome, payload.cnpj, payload.email, payload.telefone, fornecedor_id),
-            )
-            row = cur.fetchone()
-            conn.commit()
-            return _rows_to_dicts(cur, [row])[0]
-
-        cur.execute(
-            _sql(
-                """
-                UPDATE fornecedores
-                SET nome = ?, cnpj = ?, email = ?, telefone = ?
-                WHERE id = ?
-                """
-            ),
-            (payload.nome, payload.cnpj, payload.email, payload.telefone, fornecedor_id),
+        nome_val = (payload.nome or razao_val).strip()
+        _update_dynamic(
+            conn,
+            "fornecedores",
+            fornecedor_id,
+            {
+                "nome": nome_val,
+                "razao_social": razao_val,
+                "nome_fantasia": payload.nome_fantasia if payload.nome_fantasia is not None else atual.get("nome_fantasia"),
+                "cnpj": payload.cnpj if payload.cnpj is not None else atual.get("cnpj"),
+                "contato": payload.contato if payload.contato is not None else atual.get("contato"),
+                "email": payload.email if payload.email is not None else atual.get("email"),
+                "telefone": payload.telefone if payload.telefone is not None else atual.get("telefone"),
+                "site": payload.site if payload.site is not None else atual.get("site"),
+                "observacoes": payload.observacoes if payload.observacoes is not None else atual.get("observacoes"),
+            },
         )
         conn.commit()
-        cur.execute("SELECT * FROM fornecedores WHERE id = ?", (fornecedor_id,))
-        return dict(cur.fetchone())
+        cur.execute(_sql("SELECT * FROM fornecedores WHERE id = ?"), (fornecedor_id,))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return _normalizar_fornecedor(rows[0]) if rows else {"id": fornecedor_id, "nome": nome_val}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao atualizar fornecedor: {exc}") from exc
     finally:
         conn.close()
 
@@ -1128,8 +1468,8 @@ def listar_vinculos():
                 v.data_interacao,
                 v.criado_em,
                 m.codigo AS material_codigo,
-                m.nome AS material_nome,
-                f.nome AS fornecedor_nome
+                COALESCE(NULLIF(m.nome, ''), m.descricao) AS material_nome,
+                COALESCE(NULLIF(f.razao_social, ''), f.nome) AS fornecedor_nome
             FROM material_fornecedor_vinculos v
             LEFT JOIN materiais m ON m.id = v.material_id
             LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
@@ -1145,50 +1485,23 @@ def listar_vinculos():
 def criar_vinculo(payload: VinculoIn):
     conn = _get_conn()
     try:
-        cur = conn.cursor()
         agora = _now_iso()
         data_int = (payload.data_interacao or "").strip() or _today_str()
-        if IS_POSTGRES:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO material_fornecedor_vinculos
-                        (material_id, fornecedor_id, tipo_relacao, fabricante_ofertado, data_interacao, criado_em)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    RETURNING id
-                    """
-                ),
-                (
-                    payload.material_id,
-                    payload.fornecedor_id,
-                    payload.tipo_relacao,
-                    payload.fabricante_ofertado,
-                    data_int,
-                    agora,
-                ),
-            )
-            novo_id = cur.fetchone()[0]
-        else:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO material_fornecedor_vinculos
-                        (material_id, fornecedor_id, tipo_relacao, fabricante_ofertado, data_interacao, criado_em)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """
-                ),
-                (
-                    payload.material_id,
-                    payload.fornecedor_id,
-                    payload.tipo_relacao,
-                    payload.fabricante_ofertado,
-                    data_int,
-                    agora,
-                ),
-            )
-            novo_id = cur.lastrowid
-
+        novo_id = _insert_dynamic(
+            conn,
+            "material_fornecedor_vinculos",
+            {
+                "material_id": payload.material_id,
+                "fornecedor_id": payload.fornecedor_id,
+                "tipo_relacao": (payload.tipo_relacao or "").strip() or None,
+                "fabricante_ofertado": (payload.fabricante_ofertado or "").strip() or None,
+                "data_interacao": data_int,
+                "criado_em": agora,
+            },
+            return_id=True,
+        )
         conn.commit()
+        cur = conn.cursor()
         cur.execute(
             _sql(
                 """
@@ -1201,8 +1514,8 @@ def criar_vinculo(payload: VinculoIn):
                     v.data_interacao,
                     v.criado_em,
                     m.codigo AS material_codigo,
-                    m.nome AS material_nome,
-                    f.nome AS fornecedor_nome
+                    COALESCE(NULLIF(m.nome, ''), m.descricao) AS material_nome,
+                    COALESCE(NULLIF(f.razao_social, ''), f.nome) AS fornecedor_nome
                 FROM material_fornecedor_vinculos v
                 LEFT JOIN materiais m ON m.id = v.material_id
                 LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
@@ -1213,6 +1526,9 @@ def criar_vinculo(payload: VinculoIn):
         )
         rows = _rows_to_dicts(cur, cur.fetchall())
         return rows[0] if rows else {"ok": True, "id": novo_id}
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao criar vínculo: {exc}") from exc
     finally:
         conn.close()
 
@@ -1229,13 +1545,49 @@ def excluir_vinculo(vinculo_id: int):
         conn.close()
 
 
+def _carregar_contexto_cotacoes(conn) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM materiais")
+    mats = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+    mat_map = {int(m["id"]): m for m in mats if m.get("id") is not None}
+
+    cur.execute("SELECT * FROM fornecedores")
+    forns = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+    forn_map = {int(f["id"]): f for f in forns if f.get("id") is not None}
+
+    cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
+    cots_raw = _rows_to_dicts(cur, cur.fetchall())
+
+    cur.execute("SELECT * FROM cotacao_itens ORDER BY id ASC")
+    itens_raw = _rows_to_dicts(cur, cur.fetchall())
+
+    cot_base_map = {int(c["id"]): dict(c) for c in cots_raw if c.get("id") is not None}
+    itens_norm = [_normalizar_item_cotacao(it, mat_map, forn_map, cot_base_map) for it in itens_raw]
+
+    itens_por_cot: Dict[int, List[Dict[str, Any]]] = {}
+    for it in itens_norm:
+        cid = it.get("cotacao_id")
+        if cid is not None:
+            itens_por_cot.setdefault(int(cid), []).append(it)
+
+    cots_norm: List[Dict[str, Any]] = []
+    cot_norm_map: Dict[int, Dict[str, Any]] = {}
+    for c in cots_raw:
+        cid = int(c["id"])
+        cn = _normalizar_cotacao(c, itens_por_cot.get(cid, []))
+        cots_norm.append(cn)
+        cot_norm_map[cid] = cn
+
+    itens_finais = [_normalizar_item_cotacao(it, mat_map, forn_map, cot_norm_map) for it in itens_raw]
+    return cots_norm, itens_finais, mat_map, forn_map
+
+
 @app.get("/api/cotacoes")
 def listar_cotacoes():
     conn = _get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
-        return _rows_to_dicts(cur, cur.fetchall())
+        cots_norm, _, _, _ = _carregar_contexto_cotacoes(conn)
+        return cots_norm
     finally:
         conn.close()
 
@@ -1244,20 +1596,14 @@ def listar_cotacoes():
 def obter_cotacao_detalhe(cotacao_id: int):
     conn = _get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(_sql("SELECT * FROM cotacoes WHERE id = ?"), (cotacao_id,))
-        cot_rows = _rows_to_dicts(cur, cur.fetchall())
-        if not cot_rows:
+        cots_norm, itens_finais, _, _ = _carregar_contexto_cotacoes(conn)
+        cot = next((c for c in cots_norm if int(c["id"]) == int(cotacao_id)), None)
+        if not cot:
             raise HTTPException(status_code=404, detail="Cotação não encontrada.")
-
-        cur.execute(
-            _sql("SELECT * FROM cotacao_itens WHERE cotacao_id = ? ORDER BY id ASC"),
-            (cotacao_id,),
-        )
-        itens_rows = _rows_to_dicts(cur, cur.fetchall())
+        itens = [it for it in itens_finais if int(it["cotacao_id"]) == int(cotacao_id)]
         return {
-            "cotacao": cot_rows[0],
-            "itens": itens_rows,
+            "cotacao": cot,
+            "itens": itens,
         }
     finally:
         conn.close()
@@ -1280,60 +1626,25 @@ def excluir_cotacao(cotacao_id: int):
 def comparar_cotacoes(material_id: Optional[int] = None, q: Optional[str] = None):
     conn = _get_conn()
     try:
-        cur = conn.cursor()
+        _, itens_finais, _, _ = _carregar_contexto_cotacoes(conn)
+        resultado = itens_finais
+
         if material_id is not None:
-            cur.execute(
-                _sql(
-                    """
-                    SELECT
-                        ci.*,
-                        c.numero AS cotacao_numero,
-                        c.fornecedor_nome,
-                        c.data_emissao,
-                        c.status AS cotacao_status
-                    FROM cotacao_itens ci
-                    JOIN cotacoes c ON c.id = ci.cotacao_id
-                    WHERE ci.material_id = ?
-                    ORDER BY ci.valor_unitario ASC, c.id DESC
-                    """
-                ),
-                (material_id,),
-            )
-        elif q and q.strip():
-            like = f"%{q.strip()}%"
-            op = "ILIKE" if IS_POSTGRES else "LIKE"
-            cur.execute(
-                _sql(
-                    f"""
-                    SELECT
-                        ci.*,
-                        c.numero AS cotacao_numero,
-                        c.fornecedor_nome,
-                        c.data_emissao,
-                        c.status AS cotacao_status
-                    FROM cotacao_itens ci
-                    JOIN cotacoes c ON c.id = ci.cotacao_id
-                    WHERE ci.descricao {op} ? OR ci.fabricante {op} ? OR c.fornecedor_nome {op} ?
-                    ORDER BY ci.valor_unitario ASC, c.id DESC
-                    """
-                ),
-                (like, like, like),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT
-                    ci.*,
-                    c.numero AS cotacao_numero,
-                    c.fornecedor_nome,
-                    c.data_emissao,
-                    c.status AS cotacao_status
-                FROM cotacao_itens ci
-                JOIN cotacoes c ON c.id = ci.cotacao_id
-                ORDER BY ci.descricao ASC, ci.valor_unitario ASC
-                """
-            )
-        return _rows_to_dicts(cur, cur.fetchall())
+            resultado = [it for it in resultado if it.get("material_id") is not None and int(it["material_id"]) == int(material_id)]
+
+        if q and q.strip():
+            termo = q.strip().lower()
+            resultado = [
+                it
+                for it in resultado
+                if termo in str(it.get("descricao") or "").lower()
+                or termo in str(it.get("fabricante") or "").lower()
+                or termo in str(it.get("fornecedor_nome") or "").lower()
+                or termo in str(it.get("cotacao_numero") or "").lower()
+            ]
+
+        resultado.sort(key=lambda x: (float(x.get("valor_unitario") or 0.0), -int(x.get("id") or 0)))
+        return resultado
     finally:
         conn.close()
 
@@ -1357,7 +1668,7 @@ async def preview_cotacao_pdf(file: UploadFile = File(...)):
     try:
         cur = conn.cursor()
         cur.execute("SELECT * FROM materiais")
-        materiais = _rows_to_dicts(cur, cur.fetchall())
+        materiais = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
         _enriquecer_sugestoes_materiais(itens, materiais)
         dup, msg_dup = _verificar_duplicidade(conn, hash_sha256, cab.get("numero"), cab.get("fornecedor"))
     finally:
@@ -1385,24 +1696,25 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
 
     cab = payload.cabecalho
     fornecedor_nome = (cab.fornecedor or "Fornecedor não informado").strip()
-    numero = (cab.numero or "").strip()
+    numero = (cab.numero or cab.processo or "").strip()
+    data_emissao = (cab.data_emissao or cab.data_cotacao or "").strip() or _today_str()
 
     conn = _get_conn()
     try:
-        cur = conn.cursor()
         dup, msg_dup = _verificar_duplicidade(conn, payload.hash_arquivo, numero, fornecedor_nome)
         if dup and not payload.permitir_duplicado:
             raise HTTPException(status_code=409, detail=msg_dup or "Cotação possivelmente duplicada.")
 
-        fornecedor_id = None
+        cur = conn.cursor()
+        fornecedor_id: Optional[int] = None
         if fornecedor_nome:
             cur.execute(
-                _sql("SELECT id FROM fornecedores WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1"),
+                _sql("SELECT id FROM fornecedores WHERE LOWER(TRIM(COALESCE(razao_social, nome))) = LOWER(TRIM(?)) LIMIT 1"),
                 (fornecedor_nome,),
             )
             f_row = cur.fetchone()
             if f_row:
-                fornecedor_id = _row_id(f_row)
+                fornecedor_id = int(_row_id(f_row))
 
         agora = _now_iso()
         total_cotacao = 0.0
@@ -1410,8 +1722,10 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
 
         for item in payload.itens:
             qtd = float(item.quantidade or 0.0)
-            v_unit = float(item.valor_unitario or 0.0)
+            v_unit_raw = item.valor_unitario if item.valor_unitario is not None else item.preco_unitario
+            v_unit = float(v_unit_raw or 0.0)
             v_total = float(item.valor_total or 0.0)
+
             if v_total <= 0 and qtd > 0 and v_unit > 0:
                 v_total = round(qtd * v_unit, 4)
             elif v_unit <= 0 and qtd > 0 and v_total > 0:
@@ -1422,6 +1736,22 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     status_code=400,
                     detail=f"Item '{item.descricao}' sem valor unitário ou total.",
                 )
+
+            item_forn_id = item.fornecedor_id or fornecedor_id
+            if not item_forn_id:
+                item_forn_id = int(
+                    _insert_dynamic(
+                        conn,
+                        "fornecedores",
+                        {
+                            "nome": fornecedor_nome,
+                            "razao_social": fornecedor_nome,
+                            "criado_em": agora,
+                        },
+                        return_id=True,
+                    )
+                )
+                fornecedor_id = item_forn_id
 
             if item.criar_novo_material and not item.material_id:
                 spec_partes = [
@@ -1434,37 +1764,58 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                 spec_str = " | ".join([p for p in spec_partes if p]) or None
                 grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
 
-                if IS_POSTGRES:
-                    cur.execute(
-                        _sql(
-                            """
-                            INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            RETURNING id
-                            """
-                        ),
-                        (item.tag, item.descricao, item.unidade or "UN", grupo, spec_str, agora),
-                    )
-                    mat_id = cur.fetchone()[0]
-                else:
-                    cur.execute(
-                        _sql(
-                            """
-                            INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            """
-                        ),
-                        (item.tag, item.descricao, item.unidade or "UN", grupo, spec_str, agora),
-                    )
-                    mat_id = cur.lastrowid
+                mat_id = _insert_dynamic(
+                    conn,
+                    "materiais",
+                    {
+                        "codigo": item.tag,
+                        "nome": item.descricao,
+                        "descricao": item.descricao,
+                        "unidade": item.unidade or "UN",
+                        "categoria": grupo,
+                        "grupo_tecnico": grupo,
+                        "especificacao": spec_str,
+                        "dn": item.dn,
+                        "de": item.de,
+                        "pn": item.pn,
+                        "fabricante": item.fabricante,
+                        "modelo": item.modelo,
+                        "status": "Em revisão",
+                        "criado_em": agora,
+                    },
+                    return_id=True,
+                )
             else:
                 mat_id = item.material_id
                 grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
 
+            if not mat_id:
+                mat_id = _insert_dynamic(
+                    conn,
+                    "materiais",
+                    {
+                        "codigo": item.tag,
+                        "nome": item.descricao,
+                        "descricao": item.descricao,
+                        "unidade": item.unidade or "UN",
+                        "categoria": grupo,
+                        "grupo_tecnico": grupo,
+                        "dn": item.dn,
+                        "de": item.de,
+                        "pn": item.pn,
+                        "fabricante": item.fabricante,
+                        "modelo": item.modelo,
+                        "status": "Em revisão",
+                        "criado_em": agora,
+                    },
+                    return_id=True,
+                )
+
             total_cotacao += v_total
             itens_resolvidos.append(
                 {
-                    "material_id": mat_id,
+                    "material_id": int(mat_id),
+                    "fornecedor_id": int(item_forn_id),
                     "descricao": item.descricao,
                     "fabricante": item.fabricante,
                     "modelo": item.modelo,
@@ -1475,93 +1826,64 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     "quantidade": qtd if qtd > 0 else 1.0,
                     "unidade": item.unidade or "UN",
                     "valor_unitario": v_unit,
+                    "preco_unitario": v_unit,
                     "valor_total": v_total,
+                    "prazo_entrega": item.prazo_entrega,
+                    "observacoes": item.observacoes,
                     "grupo_tecnico": grupo,
                 }
             )
 
         total_cotacao = round(total_cotacao, 2)
+        numero_final = numero or f"COT-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
 
-        if IS_POSTGRES:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO cotacoes (
-                        numero, fornecedor_id, fornecedor_nome, data_emissao,
-                        status, observacoes, valor_total, hash_arquivo, nome_arquivo, criado_em
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    RETURNING id
-                    """
-                ),
-                (
-                    numero or None,
-                    fornecedor_id,
-                    fornecedor_nome,
-                    cab.data_emissao or _today_str(),
-                    "Importada",
-                    cab.observacoes or "",
-                    total_cotacao,
-                    payload.hash_arquivo,
-                    payload.nome_arquivo,
-                    agora,
-                ),
-            )
-            cotacao_id = cur.fetchone()[0]
-        else:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO cotacoes (
-                        numero, fornecedor_id, fornecedor_nome, data_emissao,
-                        status, observacoes, valor_total, hash_arquivo, nome_arquivo, criado_em
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """
-                ),
-                (
-                    numero or None,
-                    fornecedor_id,
-                    fornecedor_nome,
-                    cab.data_emissao or _today_str(),
-                    "Importada",
-                    cab.observacoes or "",
-                    total_cotacao,
-                    payload.hash_arquivo,
-                    payload.nome_arquivo,
-                    agora,
-                ),
-            )
-            cotacao_id = cur.lastrowid
+        cotacao_id = _insert_dynamic(
+            conn,
+            "cotacoes",
+            {
+                "numero": numero_final,
+                "processo": numero_final,
+                "fornecedor_id": fornecedor_id,
+                "fornecedor_nome": fornecedor_nome,
+                "data_emissao": data_emissao,
+                "data_cotacao": data_emissao,
+                "status": "Importada",
+                "observacoes": cab.observacoes or "",
+                "valor_total": total_cotacao,
+                "hash_arquivo": payload.hash_arquivo,
+                "arquivo_hash": payload.hash_arquivo,
+                "nome_arquivo": payload.nome_arquivo,
+                "arquivo_nome": payload.nome_arquivo,
+                "criado_em": agora,
+            },
+            return_id=True,
+        )
 
         for ir in itens_resolvidos:
-            cur.execute(
-                _sql(
-                    """
-                    INSERT INTO cotacao_itens (
-                        cotacao_id, material_id, descricao, fabricante, modelo,
-                        tag, dn, de, pn, quantidade, unidade,
-                        valor_unitario, valor_total, grupo_tecnico
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """
-                ),
-                (
-                    cotacao_id,
-                    ir["material_id"],
-                    ir["descricao"],
-                    ir["fabricante"],
-                    ir["modelo"],
-                    ir["tag"],
-                    ir["dn"],
-                    ir["de"],
-                    ir["pn"],
-                    ir["quantidade"],
-                    ir["unidade"],
-                    ir["valor_unitario"],
-                    ir["valor_total"],
-                    ir["grupo_tecnico"],
-                ),
+            _insert_dynamic(
+                conn,
+                "cotacao_itens",
+                {
+                    "cotacao_id": cotacao_id,
+                    "material_id": ir["material_id"],
+                    "fornecedor_id": ir["fornecedor_id"],
+                    "descricao": ir["descricao"],
+                    "fabricante": ir["fabricante"],
+                    "modelo": ir["modelo"],
+                    "tag": ir["tag"],
+                    "dn": ir["dn"],
+                    "de": ir["de"],
+                    "pn": ir["pn"],
+                    "quantidade": ir["quantidade"],
+                    "unidade": ir["unidade"],
+                    "valor_unitario": ir["valor_unitario"],
+                    "preco_unitario": ir["preco_unitario"],
+                    "valor_total": ir["valor_total"],
+                    "prazo_entrega": ir["prazo_entrega"],
+                    "observacoes": ir["observacoes"],
+                    "grupo_tecnico": ir["grupo_tecnico"],
+                },
+                return_id=False,
             )
 
         conn.commit()
