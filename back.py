@@ -1,22 +1,22 @@
 import hashlib
 import io
-import json
 import os
 import re
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 try:
     import psycopg2
-    from psycopg2.extras import RealDictCursor
 except ImportError:
     psycopg2 = None
-    RealDictCursor = None
 
 try:
     from pypdf import PdfReader
@@ -37,11 +37,12 @@ except ImportError:
     Image = None
     pytesseract = None
 
+BASE_DIR = Path(__file__).resolve().parent
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-SQLITE_PATH = os.getenv("SQLITE_PATH", "central.db").strip()
+SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.2.1-opt")
+app = FastAPI(title="Central de Cotações API", version="2.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,7 +62,7 @@ def _normalize_pg_url(url: str) -> str:
 def _get_conn():
     if IS_POSTGRES:
         if psycopg2 is None:
-            raise RuntimeError("psycopg2 não instalado para conexão PostgreSQL.")
+            raise RuntimeError("psycopg2 não instalado para ligação PostgreSQL.")
         return psycopg2.connect(_normalize_pg_url(DATABASE_URL))
     conn = sqlite3.connect(SQLITE_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
@@ -245,6 +246,20 @@ class MaterialIn(BaseModel):
     unidade: str = "UN"
     grupo_tecnico: Optional[str] = None
     especificacao: Optional[str] = None
+
+
+class ItemBaseImport(BaseModel):
+    codigo: Optional[str] = None
+    nome: Optional[str] = None
+    descricao: Optional[str] = None
+    unidade: Optional[str] = "UN"
+    grupo_tecnico: Optional[str] = None
+    especificacao: Optional[str] = None
+
+
+class ImportarBaseJsonIn(BaseModel):
+    itens: List[ItemBaseImport] = Field(default_factory=list)
+    atualizar_existentes: bool = False
 
 
 class FornecedorIn(BaseModel):
@@ -463,8 +478,13 @@ def extrair_texto_pdf(pdf_bytes: bytes) -> Tuple[str, str]:
     return texto_nativo.strip(), metodo
 
 
-_NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,4})|\d+(?:[.,]\d{1,4})?)(?![A-Za-z0-9])")
-_UNID_RE = re.compile(r"\b(UN|UND|PC|PÇ|KG|G|M|M2|M3|CJ|JG|CX|PC|LT|L|BAR|VB|BR|RL|ROLO|TON|T)\b", re.IGNORECASE)
+_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,4})|\d+(?:[.,]\d{1,4})?)(?![A-Za-z0-9])"
+)
+_UNID_RE = re.compile(
+    r"\b(UN|UND|PC|PÇ|KG|G|M|M2|M3|CJ|JG|CX|LT|L|BAR|VB|BR|RL|ROLO|TON|T)\b",
+    re.IGNORECASE,
+)
 
 
 def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
@@ -535,18 +555,14 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 unidade = "UN"
 
         qtd = nums[0] if nums[0] > 0 else 1.0
-        if len(nums) >= 2:
-            v_unit = nums[-2]
-            v_total = nums[-1]
-            if qtd > 0 and v_unit > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
-                if len(nums) >= 3 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
-                    qtd = nums[-3]
-                    v_unit = nums[-2]
-                elif v_total == 0 and v_unit > 0:
-                    v_total = round(qtd * v_unit, 4)
-        else:
-            v_unit = nums[-1]
-            v_total = round(qtd * v_unit, 4)
+        v_unit = nums[-2]
+        v_total = nums[-1]
+        if qtd > 0 and v_unit > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
+            if len(nums) >= 3 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
+                qtd = nums[-3]
+                v_unit = nums[-2]
+            elif v_total == 0 and v_unit > 0:
+                v_total = round(qtd * v_unit, 4)
 
         desc_limpa = _NUM_RE.sub(" ", ln)
         desc_limpa = re.sub(r"\bR\$\s*", " ", desc_limpa, flags=re.IGNORECASE)
@@ -599,7 +615,7 @@ def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List
         item["grupo_tecnico"] = grupo_item
 
         melhor_id = None
-        melhor_score = 0
+        melhor_score = 0.0
         grupo_incompativel = False
 
         for m in materiais:
@@ -639,11 +655,14 @@ def _verificar_duplicidade(
 ) -> Tuple[bool, Optional[str]]:
     cur = conn.cursor()
     if hash_arquivo:
-        cur.execute(_sql("SELECT id, numero, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"), (hash_arquivo,))
+        cur.execute(
+            _sql("SELECT id, numero, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"),
+            (hash_arquivo,),
+        )
         row = cur.fetchone()
         if row:
             r = dict(row) if not IS_POSTGRES else dict(zip([d[0] for d in cur.description], row))
-            return True, f"Arquivo já importado na cotação #{r['id']} ({r.get('numero') or 'sem número'})."
+            return True, f"Ficheiro já importado na cotação #{r['id']} ({r.get('numero') or 'sem número'})."
 
     if numero and fornecedor:
         cur.execute(
@@ -686,8 +705,7 @@ def listar_materiais(q: Optional[str] = None):
             )
         else:
             cur.execute("SELECT * FROM materiais ORDER BY id DESC")
-        rows = cur.fetchall()
-        return _rows_to_dicts(cur, rows)
+        return _rows_to_dicts(cur, cur.fetchall())
     finally:
         conn.close()
 
@@ -731,6 +749,92 @@ def criar_material(payload: MaterialIn):
         conn.close()
 
 
+@app.post("/api/gestao/materiais/importar-base-json")
+def importar_base_json(payload: ImportarBaseJsonIn = Body(...)):
+    if not payload.itens:
+        raise HTTPException(status_code=400, detail="Nenhum item enviado para importação.")
+
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        agora = datetime.utcnow().isoformat()
+        inseridos = 0
+        atualizados = 0
+
+        for item in payload.itens:
+            nome_final = (item.nome or item.descricao or "").strip()
+            if not nome_final:
+                continue
+
+            codigo_final = (item.codigo or "").strip() or None
+            unidade_final = (item.unidade or "UN").strip() or "UN"
+            spec_final = (item.especificacao or "").strip() or None
+            grupo_final = (
+                (item.grupo_tecnico or "").strip()
+                or classificar_grupo_tecnico(f"{nome_final} {spec_final or ''}")
+            )
+
+            existente = None
+            if codigo_final:
+                cur.execute(
+                    _sql("SELECT id FROM materiais WHERE UPPER(TRIM(codigo)) = UPPER(TRIM(?)) LIMIT 1"),
+                    (codigo_final,),
+                )
+                row = cur.fetchone()
+                if row:
+                    existente = row[0] if IS_POSTGRES else row["id"]
+
+            if not existente:
+                cur.execute(
+                    _sql("SELECT id FROM materiais WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1"),
+                    (nome_final,),
+                )
+                row = cur.fetchone()
+                if row:
+                    existente = row[0] if IS_POSTGRES else row["id"]
+
+            if existente:
+                if payload.atualizar_existentes:
+                    cur.execute(
+                        _sql(
+                            """
+                            UPDATE materiais
+                            SET nome = ?, unidade = ?, grupo_tecnico = ?, especificacao = ?
+                            WHERE id = ?
+                            """
+                        ),
+                        (nome_final, unidade_final, grupo_final, spec_final, existente),
+                    )
+                    atualizados += 1
+            else:
+                cur.execute(
+                    _sql(
+                        """
+                        INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (codigo_final, nome_final, unidade_final, grupo_final, spec_final, agora),
+                )
+                inseridos += 1
+
+        conn.commit()
+        return {
+            "ok": True,
+            "inseridos": inseridos,
+            "atualizados": atualizados,
+            "total_processados": inseridos + atualizados,
+        }
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao importar base de itens: {exc}") from exc
+    finally:
+        conn.close()
+
+
 @app.delete("/api/materiais/{material_id}")
 def excluir_material(material_id: int):
     conn = _get_conn()
@@ -763,8 +867,7 @@ def listar_fornecedores(q: Optional[str] = None):
             )
         else:
             cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
-        rows = cur.fetchall()
-        return _rows_to_dicts(cur, rows)
+        return _rows_to_dicts(cur, cur.fetchall())
     finally:
         conn.close()
 
@@ -825,8 +928,7 @@ def listar_cotacoes():
     try:
         cur = conn.cursor()
         cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
-        rows = cur.fetchall()
-        return _rows_to_dicts(cur, rows)
+        return _rows_to_dicts(cur, cur.fetchall())
     finally:
         conn.close()
 
@@ -847,11 +949,11 @@ def excluir_cotacao(cotacao_id: int):
 @app.post("/api/cotacoes/pdf/preview")
 async def preview_cotacao_pdf(file: UploadFile = File(...)):
     if not file:
-        raise HTTPException(status_code=400, detail="Arquivo PDF não enviado.")
+        raise HTTPException(status_code=400, detail="Ficheiro PDF não enviado.")
 
     pdf_bytes = await file.read()
     if not pdf_bytes:
-        raise HTTPException(status_code=400, detail="Arquivo PDF vazio.")
+        raise HTTPException(status_code=400, detail="Ficheiro PDF vazio.")
 
     hash_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
     texto_extraido, metodo = extrair_texto_pdf(pdf_bytes)
@@ -887,7 +989,7 @@ async def preview_cotacao_pdf(file: UploadFile = File(...)):
 @app.post("/api/cotacoes/importar-json")
 def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
     if not payload.itens:
-        raise HTTPException(status_code=400, detail="A cotação precisa ter ao menos um item.")
+        raise HTTPException(status_code=400, detail="A cotação precisa de ter pelo menos um item.")
 
     cab = payload.cabecalho
     fornecedor_nome = (cab.fornecedor or "Fornecedor não informado").strip()
@@ -902,7 +1004,10 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
 
         fornecedor_id = None
         if fornecedor_nome:
-            cur.execute(_sql("SELECT id FROM fornecedores WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1"), (fornecedor_nome,))
+            cur.execute(
+                _sql("SELECT id FROM fornecedores WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1"),
+                (fornecedor_nome,),
+            )
             f_row = cur.fetchone()
             if f_row:
                 fornecedor_id = f_row[0] if IS_POSTGRES else f_row["id"]
@@ -1088,11 +1193,6 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
     finally:
         conn.close()
 
-from pathlib import Path
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-
-BASE_DIR = Path(__file__).resolve().parent
 
 if (BASE_DIR / "index.html").exists():
     @app.get("/")
