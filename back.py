@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.9.3")
+app = FastAPI(title="Central de Cotações API", version="2.9.4")
 
 app.add_middleware(
     CORSMiddleware,
@@ -941,7 +941,6 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 data_emissao = m_dt.group(1).strip()
                 break
 
-    # Isola apenas a página 3 (Descrição Resumida dos Produtos Ofertados)
     linhas_resumo: List[str] = []
     em_resumo = False
     for ln in linhas:
@@ -961,7 +960,6 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         if em_resumo and not low.startswith("[tabelas]"):
             linhas_resumo.append(re.sub(r"^\s*\[P\d+\]\s*", "", ln).strip())
 
-    # Coleta blocos principais de descrição (ex: MEDIDOR ELETROMAGNÉTICO DE VAZÃO ... DN XXXMM ...)
     blocos_desc: List[str] = []
     bloco_atual: List[str] = []
     coletando_bloco = False
@@ -976,21 +974,25 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
             continue
 
         if coletando_bloco:
-            if any(
-                low.startswith(k)
-                for k in (
-                    "ncm",
-                    "icms",
-                    "pis",
-                    "cofins",
-                    "ipi",
-                    "difal",
-                    "01",
-                    "02",
-                    "03",
-                    "total com impostos",
+            if (
+                any(
+                    low.startswith(k)
+                    for k in (
+                        "ncm",
+                        "icms",
+                        "pis",
+                        "cofins",
+                        "ipi",
+                        "difal",
+                        "01",
+                        "02",
+                        "03",
+                        "total com impostos",
+                    )
                 )
-            ) or re.fullmatch(r"[\d.,\s]+", ln) or re.fullmatch(r"\d{1,3}\s*dias?", low):
+                or re.fullmatch(r"[\d.,\s]+", ln)
+                or re.fullmatch(r"\d{1,3}\s*dias?", low)
+            ):
                 blocos_desc.append(re.sub(r"\s+", " ", " ".join(bloco_atual)).strip())
                 bloco_atual = []
                 coletando_bloco = False
@@ -1000,7 +1002,9 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
     if bloco_atual:
         blocos_desc.append(re.sub(r"\s+", " ", " ".join(bloco_atual)).strip())
 
-    # Extrai quantidades decimais (ex: 2,00 / 1,00) e valores grandes (>= 1.000) da página 3
+    re_val_amplo = re.compile(r"(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2}|\d+[.,]\d{2})")
+    re_qtd_dec = re.compile(r"\b(\d+,\d{2})\b")
+
     quantidades_p3: List[float] = []
     valores_grandes_p3: List[float] = []
     prazo_p3: Optional[str] = None
@@ -1010,26 +1014,30 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         if m_pr and not prazo_p3:
             prazo_p3 = f"{m_pr.group(1)} dias"
 
-        # Ignora linhas de impostos / alíquotas / NCM
         if re.search(r"\b(ncm|icms|pis|cofins|ipi|difal|%)\b", ln, re.IGNORECASE):
             continue
 
-        for m in _VALOR_DECIMAL_RE.finditer(ln):
-            val = _parse_numero_br(m.group(1))
-            if 0 < val <= 500:
-                quantidades_p3.append(val)
-            elif val >= 1000:
-                valores_grandes_p3.append(val)
+        ln_sem_medidas = re.sub(r"\b\d+(?:[.,]\d+)?\s*(?:mm|cm|m|pol|w|hz|v|bar|psi)\b", " ", ln, flags=re.IGNORECASE)
 
-    # Em tabelas com Unitário e Total, os valores vêm em pares (Unit, Total) ou únicos (Unit == Total)
+        for m_q in re_qtd_dec.finditer(ln_sem_medidas):
+            q_v = _parse_numero_br(m_q.group(1))
+            if 0 < q_v <= 500:
+                quantidades_p3.append(q_v)
+
+        for m_v in re_val_amplo.finditer(ln_sem_medidas):
+            v_v = _parse_numero_br(m_v.group(1))
+            if v_v >= 1000:
+                valores_grandes_p3.append(v_v)
+
     pares_valores: List[Tuple[float, float]] = []
     i = 0
     while i < len(valores_grandes_p3):
         v1 = valores_grandes_p3[i]
         if i + 1 < len(valores_grandes_p3):
             v2 = valores_grandes_p3[i + 1]
-            # Se v2 é múltiplo próximo de v1 (ex: 37549.51 e 75099.02) ou igual (46685.15 e 46685.15)
-            if abs(v2 - v1) < 0.05 or (v1 > 0 and abs((v2 / v1) - round(v2 / v1)) < 0.02 and 1 <= round(v2 / v1) <= 20):
+            if abs(v2 - v1) < 0.05 or (
+                v1 > 0 and abs((v2 / v1) - round(v2 / v1)) < 0.02 and 1 <= round(v2 / v1) <= 20
+            ):
                 pares_valores.append((round(v1, 2), round(v2, 2)))
                 i += 2
                 continue
@@ -1039,6 +1047,9 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
     itens_finais: List[Dict[str, Any]] = []
     for idx, desc in enumerate(blocos_desc):
         desc_limpa = re.sub(r"^\s*\|?\s*0?\d+\s*\|?\s*", "", desc).strip()
+        desc_limpa = re.sub(r"^\d+,\d{2}\s+", "", desc_limpa).strip()
+        desc_limpa = re.sub(r"^\bdias?\b\s*", "", desc_limpa, flags=re.IGNORECASE).strip()
+
         qtd = quantidades_p3[idx] if idx < len(quantidades_p3) else 1.0
         v_unit, v_total = pares_valores[idx] if idx < len(pares_valores) else (0.0, 0.0)
 
@@ -1202,7 +1213,7 @@ def exportar_backup():
         cotacao_itens = _rows_to_dicts(cur, cur.fetchall())
 
         payload = {
-            "versao": "2.9.3",
+            "versao": "2.9.4",
             "exportado_em": _now_iso(),
             "materiais": materiais,
             "fornecedores": fornecedores,
