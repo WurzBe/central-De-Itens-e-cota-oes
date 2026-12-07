@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.9.1")
+app = FastAPI(title="Central de Cotações API", version="2.9.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -745,26 +745,64 @@ def classificar_grupo_tecnico(texto: str) -> Optional[str]:
     return None
 
 
-def extrair_especificacoes_tecnicas(desc: str) -> Dict[str, Optional[str]]:
+_MARCAS_CONHECIDAS = [
+    "KROHNE",
+    "CONAUT",
+    "SAINT-GOBAIN",
+    "SAINT GOBAIN",
+    "AMANCO",
+    "TIGRE",
+    "ENDRESS+HAUSER",
+    "ENDRESS",
+    "SIEMENS",
+    "ABB",
+    "SCHNEIDER",
+    "WEG",
+    "FLSMIDTH",
+    "KSB",
+    "GRUNDFOS",
+    "XYLEM",
+    "BERMAD",
+    "DOROT",
+]
+
+
+def extrair_especificacoes_tecnicas(desc: str, texto_contexto: str = "") -> Dict[str, Optional[str]]:
     texto = desc or ""
+    ctx = f"{texto} {texto_contexto or ''}"
+
     dn_match = re.search(r"\bDN\s*[-:]?\s*(\d{2,4})\b", texto, re.IGNORECASE)
     de_match = re.search(r"\bDE\s*[-:]?\s*(\d{2,4}(?:[.,]\d+)?)\b", texto, re.IGNORECASE)
     pn_match = re.search(r"\bPN\s*[-:]?\s*(\d{1,3})\b", texto, re.IGNORECASE)
     tag_match = re.search(r"\bTAG\s*[-:]?\s*([A-Z0-9_-]{2,20})\b", texto, re.IGNORECASE)
     fab_match = re.search(
         r"\b(?:FAB(?:RICANTE)?|MARCA)\s*[:\-]\s*([A-Za-z0-9À-ÿ &.-]{2,35})",
-        texto,
+        ctx,
         re.IGNORECASE,
     )
     mod_match = re.search(
-        r"\b(?:MOD(?:ELO)?|REF(?:ERENCIA|ERÊNCIA)?)\s*[:\-]\s*([A-Za-z0-9À-ÿ/._-]{2,35})",
+        r"\b(?:MOD(?:ELO)?|OPTIFLUX|OPTISONIC|OPTIMASS|WATERFLUX)\b[\s:-]*([A-Z0-9À-ÿ/._-]{1,25})?",
         texto,
         re.IGNORECASE,
     )
 
+    fabricante_val = fab_match.group(1).strip() if fab_match else None
+    if not fabricante_val:
+        ctx_up = ctx.upper()
+        for marca in _MARCAS_CONHECIDAS:
+            if re.search(r"\b" + re.escape(marca) + r"\b", ctx_up):
+                fabricante_val = marca
+                break
+
+    modelo_val = None
+    if mod_match:
+        full_mod = mod_match.group(0).strip()
+        m_opt = re.search(r"\b(OPTIFLUX\s+[A-Z0-9]+|OPTISONIC\s+[A-Z0-9]+|OPTIMASS\s+[A-Z0-9]+|WATERFLUX\s+[A-Z0-9]+)\b", texto, re.IGNORECASE)
+        modelo_val = m_opt.group(1).strip().upper() if m_opt else full_mod
+
     return {
-        "fabricante": fab_match.group(1).strip() if fab_match else None,
-        "modelo": mod_match.group(1).strip() if mod_match else None,
+        "fabricante": fabricante_val,
+        "modelo": modelo_val,
         "tag": tag_match.group(1).strip().upper() if tag_match else None,
         "dn": dn_match.group(1).strip() if dn_match else None,
         "de": de_match.group(1).replace(",", ".").strip() if de_match else None,
@@ -776,7 +814,6 @@ def _parse_numero_br(raw: str) -> float:
     s = (raw or "").strip().replace("R$", "").replace(" ", "")
     if not s:
         return 0.0
-    # Caso venha com dois pontos como 75.099.02 ou 5.602.22
     if s.count(".") >= 2 and "," not in s:
         partes = s.split(".")
         s = "".join(partes[:-1]) + "." + partes[-1]
@@ -906,7 +943,7 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 data_emissao = m_dt.group(1).strip()
                 break
 
-    # Isola o bloco de "Descrição Resumida dos Produtos Ofertados" para não duplicar com as fichas técnicas
+    # Isola apenas a página 3 / bloco de Descrição Resumida dos Produtos Ofertados
     linhas_resumo: List[str] = []
     em_resumo = False
     for ln in linhas:
@@ -916,6 +953,8 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
             continue
         if em_resumo and (
             "total com impostos indicados" in low
+            or low.startswith("--- pág 4")
+            or low.startswith("--- pag 4")
             or "condições gerais de fornecimento" in low
             or "condicoes gerais de fornecimento" in low
             or "aceite da proposta" in low
@@ -926,9 +965,37 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
 
     alvo_linhas = linhas_resumo if linhas_resumo else linhas
 
-    itens: List[Dict[str, Any]] = []
-    item_atual: Optional[Dict[str, Any]] = None
-    pendentes_apos_bloco: List[str] = []
+    itens_por_num: Dict[int, Dict[str, Any]] = {}
+    ordem_itens: List[int] = []
+    ultimo_num: Optional[int] = None
+    prazo_pendente: Optional[str] = None
+    valores_pendentes: List[float] = []
+    qtd_pendente: Optional[float] = None
+
+    def _garantir_item(num: int) -> Dict[str, Any]:
+        nonlocal ultimo_num, prazo_pendente, valores_pendentes, qtd_pendente
+        if num not in itens_por_num:
+            itens_por_num[num] = {
+                "numero_item": num,
+                "descricao_partes": [],
+                "quantidade": None,
+                "unidade": "UN",
+                "prazo_entrega": None,
+                "valores": [],
+            }
+            ordem_itens.append(num)
+        ultimo_num = num
+        it = itens_por_num[num]
+        if prazo_pendente and not it["prazo_entrega"]:
+            it["prazo_entrega"] = prazo_pendente
+            prazo_pendente = None
+        if qtd_pendente is not None and it["quantidade"] is None:
+            it["quantidade"] = qtd_pendente
+            qtd_pendente = None
+        if valores_pendentes and not it["valores"]:
+            it["valores"].extend(valores_pendentes)
+            valores_pendentes = []
+        return it
 
     for ln in alvo_linhas:
         ln_limpa = re.sub(r"^\s*\[P\d+\]\s*", "", ln).strip()
@@ -970,57 +1037,100 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         ):
             continue
 
-        # Detecta início de item numerado: "01" ou "| 01 |" ou "01 MEDIDOR..."
+        # Caso a linha contenha "03 1,00 MEDIDOR..." ou "01 MEDIDOR..." ou "02"
         m_num_sozinho = re.fullmatch(r"\|?\s*0?([1-9]\d?)\s*\|?", ln_limpa)
-        m_num_junto = re.match(r"^\|?\s*0?([1-9]\d?)\s*\|?\s+([A-ZÀ-Ú]{3,}.*)", ln_limpa, re.IGNORECASE)
+        m_num_junto = re.match(r"^\|?\s*0?([1-9]\d?)\s*\|?\s+(.+)$", ln_limpa)
 
         if m_num_sozinho or m_num_junto:
             num_item = int((m_num_sozinho or m_num_junto).group(1))
-            desc_inicial = m_num_junto.group(2).strip(" |") if m_num_junto else ""
-            item_atual = {
-                "numero_item": num_item,
-                "descricao_partes": [desc_inicial] if desc_inicial else [],
-                "quantidade": 1.0,
-                "unidade": "UN",
-                "prazo_entrega": None,
-                "valores": [],
-            }
-            itens.append(item_atual)
+            resto = (m_num_junto.group(2).strip(" |") if m_num_junto else "")
+            it = _garantir_item(num_item)
+
+            if resto:
+                # Se vier "1,00 MEDIDOR..." logo após o número do item
+                m_qtd_resto = re.match(r"^(\d+,\d{2})\s+(.+)$", resto)
+                if m_qtd_resto:
+                    q_val = _parse_numero_br(m_qtd_resto.group(1))
+                    if 0 < q_val <= 10000 and it["quantidade"] is None:
+                        it["quantidade"] = q_val
+                    resto = m_qtd_resto.group(2).strip()
+
+                vals_no_resto = [_parse_numero_br(m.group(1)) for m in _VALOR_DECIMAL_RE.finditer(resto)]
+                if vals_no_resto:
+                    it["valores"].extend([v for v in vals_no_resto if v > 0])
+                    resto = _VALOR_DECIMAL_RE.sub(" ", resto)
+                    resto = re.sub(r"\bR\$\s*", " ", resto, flags=re.IGNORECASE)
+
+                resto = re.sub(r"\bdias?\b", " ", resto, flags=re.IGNORECASE)
+                resto = re.sub(r"\s+", " ", resto).strip(" |")
+                if resto and not re.fullmatch(r"[\d.,\s]+", resto):
+                    it["descricao_partes"].append(resto)
             continue
 
-        if item_atual is not None:
-            # Prazo de entrega ex: "55 dias"
-            m_prazo = re.search(r"\b(\d{1,3}\s*dias?)\b", ln_limpa, re.IGNORECASE)
-            if m_prazo and len(ln_limpa) <= 25:
-                item_atual["prazo_entrega"] = m_prazo.group(1).strip()
-                continue
+        # Prazo isolado: "55 dias" ou "55" ou "dias ..."
+        m_prazo_full = re.fullmatch(r"\|?\s*(\d{1,3})\s*dias?\s*\|?", ln_limpa, re.IGNORECASE)
+        if m_prazo_full:
+            prazo_str = f"{m_prazo_full.group(1)} dias"
+            if ultimo_num is not None and not itens_por_num[ultimo_num]["prazo_entrega"]:
+                itens_por_num[ultimo_num]["prazo_entrega"] = prazo_str
+            else:
+                prazo_pendente = prazo_str
+            continue
 
-            # Quantidade decimal isolada ex: "2,00" ou "1,00"
-            if re.fullmatch(r"\|?\s*\d+,\d{2}\s*\|?", ln_limpa):
-                qtd_val = _parse_numero_br(ln_limpa)
-                if qtd_val > 0 and qtd_val <= 10000:
-                    item_atual["quantidade"] = qtd_val
-                    continue
+        # Linha começando com "dias ..." (quando o número do prazo ficou na linha anterior)
+        if re.match(r"^\|?\s*dias?\b", low):
+            vals_d = [_parse_numero_br(m.group(1)) for m in _VALOR_DECIMAL_RE.finditer(ln_limpa)]
+            vals_monetarios = [v for v in vals_d if v >= 100]
+            if vals_monetarios:
+                if ultimo_num is not None and not itens_por_num[ultimo_num]["valores"]:
+                    itens_por_num[ultimo_num]["valores"].extend(vals_monetarios)
+                else:
+                    valores_pendentes.extend(vals_monetarios)
+            continue
 
-            # Valores monetários ex: "37.549,51" ou "75.099.02"
-            if re.fullmatch(r"\|?\s*\d{1,3}(?:[.,]\d{3})+[.,]\d{2}\s*\|?", ln_limpa):
-                item_atual["valores"].append(_parse_numero_br(ln_limpa))
-                continue
+        # Quantidade decimal isolada ex: "2,00" ou "1,00"
+        if re.fullmatch(r"\|?\s*\d+,\d{2}\s*\|?", ln_limpa):
+            qtd_val = _parse_numero_br(ln_limpa)
+            if 0 < qtd_val <= 10000:
+                if ultimo_num is not None and itens_por_num[ultimo_num]["quantidade"] is None:
+                    itens_por_num[ultimo_num]["quantidade"] = qtd_val
+                else:
+                    qtd_pendente = qtd_val
+            continue
 
-            # Linha de descrição do item
-            texto_desc = ln_limpa.strip(" |")
-            if texto_desc and not re.fullmatch(r"[\d.,\s]+", texto_desc):
-                item_atual["descricao_partes"].append(texto_desc)
-        else:
-            pendentes_apos_bloco.append(ln_limpa)
+        # Valores monetários isolados ex: "37.549,51" ou "75.099.02"
+        if re.fullmatch(r"\|?\s*\d{1,3}(?:[.,]\d{3})+[.,]\d{2}\s*\|?", ln_limpa):
+            v_num = _parse_numero_br(ln_limpa)
+            if v_num > 0:
+                if ultimo_num is not None:
+                    itens_por_num[ultimo_num]["valores"].append(v_num)
+                else:
+                    valores_pendentes.append(v_num)
+            continue
+
+        # Linha normal de descrição
+        texto_desc = re.sub(r"\bdias?\b", " ", ln_limpa, flags=re.IGNORECASE)
+        vals_inline = [_parse_numero_br(m.group(1)) for m in _VALOR_DECIMAL_RE.finditer(texto_desc)]
+        vals_grandes = [v for v in vals_inline if v >= 100]
+        if vals_grandes and ultimo_num is not None and not itens_por_num[ultimo_num]["valores"]:
+            itens_por_num[ultimo_num]["valores"].extend(vals_grandes)
+            texto_desc = _VALOR_DECIMAL_RE.sub(" ", texto_desc)
+
+        texto_desc = re.sub(r"\bR\$\s*", " ", texto_desc, flags=re.IGNORECASE)
+        texto_desc = re.sub(r"\s+", " ", texto_desc).strip(" |")
+
+        if texto_desc and not re.fullmatch(r"[\d.,\s]+", texto_desc):
+            if ultimo_num is not None:
+                itens_por_num[ultimo_num]["descricao_partes"].append(texto_desc)
 
     itens_finais: List[Dict[str, Any]] = []
-    for it in itens:
+    for num in ordem_itens:
+        it = itens_por_num[num]
         desc = re.sub(r"\s+", " ", " ".join(it["descricao_partes"])).strip()
         if not desc:
             continue
 
-        qtd = float(it["quantidade"] or 1.0)
+        qtd = float(it["quantidade"] if it["quantidade"] is not None else 1.0)
         vals = [float(v) for v in it["valores"] if float(v) > 0]
 
         v_unit = 0.0
@@ -1037,7 +1147,7 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         elif v_unit <= 0 and v_total > 0 and qtd > 0:
             v_unit = round(v_total / qtd, 2)
 
-        specs = extrair_especificacoes_tecnicas(desc)
+        specs = extrair_especificacoes_tecnicas(desc, texto_contexto=f"{fornecedor} {texto[:1500]}")
         grupo = classificar_grupo_tecnico(desc)
 
         itens_finais.append(
@@ -1192,7 +1302,7 @@ def exportar_backup():
         cotacao_itens = _rows_to_dicts(cur, cur.fetchall())
 
         payload = {
-            "versao": "2.9.1",
+            "versao": "2.9.2",
             "exportado_em": _now_iso(),
             "materiais": materiais,
             "fornecedores": fornecedores,
