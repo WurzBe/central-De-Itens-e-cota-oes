@@ -1,76 +1,47 @@
-from __future__ import annotations
-
-import base64
 import hashlib
 import io
 import json
 import os
 import re
 import sqlite3
-import tempfile
-import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-
-# Dependências opcionais de extração e OCR
-try:
-    from pypdf import PdfReader
-except Exception:  # pragma: no cover
-    PdfReader = None  # type: ignore
-
-try:
-    import pdfplumber
-except Exception:  # pragma: no cover
-    pdfplumber = None  # type: ignore
-
-try:
-    import pypdfium2 as pdfium
-except Exception:  # pragma: no cover
-    pdfium = None  # type: ignore
-
-try:
-    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
-except Exception:  # pragma: no cover
-    Image = None  # type: ignore
-    ImageEnhance = None  # type: ignore
-    ImageFilter = None  # type: ignore
-    ImageOps = None  # type: ignore
-
-try:
-    import pytesseract
-except Exception:  # pragma: no cover
-    pytesseract = None  # type: ignore
 
 try:
     import psycopg2
     from psycopg2.extras import RealDictCursor
-    from psycopg2.pool import ThreadedConnectionPool
-except Exception:  # pragma: no cover
-    psycopg2 = None  # type: ignore
-    RealDictCursor = None  # type: ignore
-    ThreadedConnectionPool = None  # type: ignore
+except ImportError:
+    psycopg2 = None
+    RealDictCursor = None
 
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
 
-APP_TITLE = "Central de Cotações API"
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
+
+try:
+    import pypdfium2 as pdfium
+    from PIL import Image
+    import pytesseract
+except ImportError:
+    pdfium = None
+    Image = None
+    pytesseract = None
+
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-SQLITE_PATH = os.getenv("SQLITE_PATH", "central.db").strip() or "central.db"
-TESSERACT_CMD = os.getenv("TESSERACT_CMD", "").strip()
-OCR_LANG = os.getenv("OCR_LANG", "por+eng").strip() or "por+eng"
+SQLITE_PATH = os.getenv("SQLITE_PATH", "central.db").strip()
+IS_POSTGRES = bool(DATABASE_URL)
 
-if TESSERACT_CMD and pytesseract is not None:
-    try:
-        pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-    except Exception:
-        pass
-
-USE_POSTGRES = bool(DATABASE_URL and psycopg2 is not None)
-
-app = FastAPI(title=APP_TITLE, version="2.2.0")
+app = FastAPI(title="Central de Cotações API", version="2.2.1-opt")
 
 app.add_middleware(
     CORSMiddleware,
@@ -80,1383 +51,1039 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_PG_POOL: Optional[Any] = None
+
+def _normalize_pg_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://") :]
+    return url
 
 
-def _get_pg_pool() -> Any:
-    global _PG_POOL
-    if not USE_POSTGRES:
-        raise RuntimeError("PostgreSQL não configurado")
-    if _PG_POOL is None:
-        _PG_POOL = ThreadedConnectionPool(minconn=1, maxconn=10, dsn=DATABASE_URL)
-    return _PG_POOL
-
-
-class _DBConnectionWrapper:
-    def __init__(self, raw_conn: Any, is_pg: bool):
-        self.raw_conn = raw_conn
-        self.is_pg = is_pg
-
-    def _adapt_sql(self, sql: str) -> str:
-        if not self.is_pg:
-            return sql
-        adapted = sql.replace("?", "%s")
-        adapted = re.sub(
-            r"\bINSERT\s+OR\s+IGNORE\s+INTO\b",
-            "INSERT INTO",
-            adapted,
-            flags=re.IGNORECASE,
-        )
-        return adapted
-
-    def execute(self, sql: str, params: Tuple[Any, ...] | List[Any] = ()) -> Any:
-        query = self._adapt_sql(sql)
-        if self.is_pg:
-            cur = self.raw_conn.cursor(cursor_factory=RealDictCursor)
-            cur.execute(query, tuple(params))
-            return cur
-        cur = self.raw_conn.cursor()
-        cur.execute(query, tuple(params))
-        return cur
-
-    def commit(self) -> None:
-        self.raw_conn.commit()
-
-    def rollback(self) -> None:
-        self.raw_conn.rollback()
-
-    def close(self) -> None:
-        if self.is_pg:
-            if _PG_POOL is not None:
-                _PG_POOL.putconn(self.raw_conn)
-            else:
-                self.raw_conn.close()
-        else:
-            self.raw_conn.close()
-
-
-def _get_db() -> _DBConnectionWrapper:
-    if USE_POSTGRES:
-        pool = _get_pg_pool()
-        conn = pool.getconn()
-        return _DBConnectionWrapper(conn, True)
-    conn = sqlite3.connect(SQLITE_PATH, timeout=30)
+def _get_conn():
+    if IS_POSTGRES:
+        if psycopg2 is None:
+            raise RuntimeError("psycopg2 não instalado para conexão PostgreSQL.")
+        return psycopg2.connect(_normalize_pg_url(DATABASE_URL))
+    conn = sqlite3.connect(SQLITE_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return _DBConnectionWrapper(conn, False)
+    return conn
 
 
-def _row_to_dict(row: Any) -> Dict[str, Any]:
-    if row is None:
-        return {}
-    if isinstance(row, dict):
-        return dict(row)
-    return {k: row[k] for k in row.keys()}
+def _sql(query: str) -> str:
+    if IS_POSTGRES:
+        return query.replace("?", "%s")
+    return query
 
 
-def _rows_to_list(rows: List[Any]) -> List[Dict[str, Any]]:
-    return [_row_to_dict(r) for r in rows]
-
-
-def _normalizar_texto(texto: str) -> str:
-    if not texto:
-        return ""
-    nfkd = unicodedata.normalize("NFKD", texto)
-    sem_acento = "".join(c for c in nfkd if not unicodedata.combining(c))
-    return re.sub(r"\s+", " ", sem_acento).strip().lower()
-
-
-def _parse_numero_br(val: Any) -> Optional[float]:
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    s = str(val).strip()
-    if not s:
-        return None
-    s = re.sub(r"[R$\s]", "", s)
-    if "," in s and "." in s:
-        if s.rfind(",") > s.rfind("."):
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    elif "," in s:
-        partes = s.split(",")
-        if len(partes[-1]) <= 3:
-            s = s.replace(".", "").replace(",", ".")
-        else:
-            s = s.replace(",", "")
-    try:
-        return float(s)
-    except ValueError:
-        return None
+def _rows_to_dicts(cursor, rows: List[Any]) -> List[Dict[str, Any]]:
+    if not rows:
+        return []
+    if not IS_POSTGRES:
+        return [dict(r) for r in rows]
+    cols = [desc[0] for desc in cursor.description]
+    return [dict(zip(cols, r)) for r in rows]
 
 
 def _init_db() -> None:
-    conn = _get_db()
+    conn = _get_conn()
     try:
-        id_pk = "SERIAL PRIMARY KEY" if USE_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS materiais (
-                id {id_pk},
-                codigo TEXT UNIQUE,
-                descricao TEXT NOT NULL,
-                unidade TEXT DEFAULT 'UN',
-                categoria TEXT DEFAULT '',
-                fabricante TEXT DEFAULT '',
-                modelo TEXT DEFAULT '',
-                dn TEXT DEFAULT '',
-                de TEXT DEFAULT '',
-                pn TEXT DEFAULT '',
-                norma TEXT DEFAULT '',
-                ativo INTEGER DEFAULT 1,
-                criado_em TEXT DEFAULT CURRENT_TIMESTAMP
+        cur = conn.cursor()
+        if IS_POSTGRES:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS materiais (
+                    id SERIAL PRIMARY KEY,
+                    codigo TEXT,
+                    nome TEXT NOT NULL,
+                    unidade TEXT DEFAULT 'UN',
+                    grupo_tecnico TEXT,
+                    especificacao TEXT,
+                    criado_em TEXT
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS fornecedores (
-                id {id_pk},
-                nome TEXT NOT NULL,
-                cnpj TEXT DEFAULT '',
-                contato TEXT DEFAULT '',
-                email TEXT DEFAULT '',
-                telefone TEXT DEFAULT '',
-                cidade_uf TEXT DEFAULT '',
-                observacoes TEXT DEFAULT '',
-                ativo INTEGER DEFAULT 1,
-                criado_em TEXT DEFAULT CURRENT_TIMESTAMP
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fornecedores (
+                    id SERIAL PRIMARY KEY,
+                    nome TEXT NOT NULL,
+                    cnpj TEXT,
+                    email TEXT,
+                    telefone TEXT,
+                    criado_em TEXT
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS cotacoes (
-                id {id_pk},
-                numero_proposta TEXT DEFAULT '',
-                fornecedor_id INTEGER,
-                fornecedor_nome TEXT DEFAULT '',
-                data_cotacao TEXT DEFAULT '',
-                validade TEXT DEFAULT '',
-                condicao_pagamento TEXT DEFAULT '',
-                prazo_entrega TEXT DEFAULT '',
-                frete TEXT DEFAULT '',
-                impostos TEXT DEFAULT '',
-                observacoes TEXT DEFAULT '',
-                valor_total REAL DEFAULT 0,
-                arquivo_hash TEXT DEFAULT '',
-                arquivo_nome TEXT DEFAULT '',
-                criado_em TEXT DEFAULT CURRENT_TIMESTAMP
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cotacoes (
+                    id SERIAL PRIMARY KEY,
+                    numero TEXT,
+                    fornecedor_id INTEGER,
+                    fornecedor_nome TEXT,
+                    data_emissao TEXT,
+                    status TEXT DEFAULT 'Importada',
+                    observacoes TEXT,
+                    valor_total DOUBLE PRECISION DEFAULT 0,
+                    hash_arquivo TEXT,
+                    nome_arquivo TEXT,
+                    criado_em TEXT
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS cotacao_itens (
-                id {id_pk},
-                cotacao_id INTEGER NOT NULL,
-                material_id INTEGER,
-                item_seq INTEGER DEFAULT 1,
-                codigo_fornecedor TEXT DEFAULT '',
-                tag TEXT DEFAULT '',
-                descricao TEXT NOT NULL,
-                fabricante TEXT DEFAULT '',
-                modelo TEXT DEFAULT '',
-                dn TEXT DEFAULT '',
-                de TEXT DEFAULT '',
-                pn TEXT DEFAULT '',
-                unidade TEXT DEFAULT 'UN',
-                quantidade REAL DEFAULT 1,
-                valor_unitario REAL DEFAULT 0,
-                valor_total REAL DEFAULT 0,
-                impostos TEXT DEFAULT '',
-                frete TEXT DEFAULT '',
-                prazo_entrega TEXT DEFAULT '',
-                observacoes TEXT DEFAULT ''
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cotacao_itens (
+                    id SERIAL PRIMARY KEY,
+                    cotacao_id INTEGER NOT NULL,
+                    material_id INTEGER,
+                    descricao TEXT NOT NULL,
+                    fabricante TEXT,
+                    modelo TEXT,
+                    tag TEXT,
+                    dn TEXT,
+                    de TEXT,
+                    pn TEXT,
+                    quantidade DOUBLE PRECISION DEFAULT 1,
+                    unidade TEXT DEFAULT 'UN',
+                    valor_unitario DOUBLE PRECISION DEFAULT 0,
+                    valor_total DOUBLE PRECISION DEFAULT 0,
+                    grupo_tecnico TEXT
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS anexos (
-                id {id_pk},
-                cotacao_id INTEGER,
-                nome_arquivo TEXT NOT NULL,
-                mime_type TEXT DEFAULT 'application/pdf',
-                tamanho_bytes INTEGER DEFAULT 0,
-                sha256 TEXT DEFAULT '',
-                conteudo_base64 TEXT NOT NULL,
-                criado_em TEXT DEFAULT CURRENT_TIMESTAMP
+        else:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS materiais (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    codigo TEXT,
+                    nome TEXT NOT NULL,
+                    unidade TEXT DEFAULT 'UN',
+                    grupo_tecnico TEXT,
+                    especificacao TEXT,
+                    criado_em TEXT
+                )
+                """
             )
-            """
-        )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fornecedores (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    nome TEXT NOT NULL,
+                    cnpj TEXT,
+                    email TEXT,
+                    telefone TEXT,
+                    criado_em TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cotacoes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    numero TEXT,
+                    fornecedor_id INTEGER,
+                    fornecedor_nome TEXT,
+                    data_emissao TEXT,
+                    status TEXT DEFAULT 'Importada',
+                    observacoes TEXT,
+                    valor_total REAL DEFAULT 0,
+                    hash_arquivo TEXT,
+                    nome_arquivo TEXT,
+                    criado_em TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cotacao_itens (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cotacao_id INTEGER NOT NULL,
+                    material_id INTEGER,
+                    descricao TEXT NOT NULL,
+                    fabricante TEXT,
+                    modelo TEXT,
+                    tag TEXT,
+                    dn TEXT,
+                    de TEXT,
+                    pn TEXT,
+                    quantidade REAL DEFAULT 1,
+                    unidade TEXT DEFAULT 'UN',
+                    valor_unitario REAL DEFAULT 0,
+                    valor_total REAL DEFAULT 0,
+                    grupo_tecnico TEXT
+                )
+                """
+            )
 
-        # Garante colunas novas em bases antigas sem quebrar registros existentes
-        novas_col_materiais = [
-            ("categoria", "TEXT DEFAULT ''"),
-            ("fabricante", "TEXT DEFAULT ''"),
-            ("modelo", "TEXT DEFAULT ''"),
-            ("dn", "TEXT DEFAULT ''"),
-            ("de", "TEXT DEFAULT ''"),
-            ("pn", "TEXT DEFAULT ''"),
-            ("norma", "TEXT DEFAULT ''"),
+        migrations = [
+            "ALTER TABLE materiais ADD COLUMN grupo_tecnico TEXT",
+            "ALTER TABLE materiais ADD COLUMN especificacao TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN hash_arquivo TEXT",
+            "ALTER TABLE cotacoes ADD COLUMN nome_arquivo TEXT",
+            "ALTER TABLE cotacao_itens ADD COLUMN de TEXT",
+            "ALTER TABLE cotacao_itens ADD COLUMN grupo_tecnico TEXT",
         ]
-        for col, tipo in novas_col_materiais:
+        for stmt in migrations:
             try:
-                conn.execute(f"ALTER TABLE materiais ADD COLUMN {col} {tipo}")
+                cur.execute(stmt)
             except Exception:
-                pass
-
-        novas_col_cotacoes = [
-            ("impostos", "TEXT DEFAULT ''"),
-            ("arquivo_hash", "TEXT DEFAULT ''"),
-            ("arquivo_nome", "TEXT DEFAULT ''"),
-        ]
-        for col, tipo in novas_col_cotacoes:
-            try:
-                conn.execute(f"ALTER TABLE cotacoes ADD COLUMN {col} {tipo}")
-            except Exception:
-                pass
-
-        novas_col_itens = [
-            ("tag", "TEXT DEFAULT ''"),
-            ("fabricante", "TEXT DEFAULT ''"),
-            ("modelo", "TEXT DEFAULT ''"),
-            ("dn", "TEXT DEFAULT ''"),
-            ("de", "TEXT DEFAULT ''"),
-            ("pn", "TEXT DEFAULT ''"),
-            ("impostos", "TEXT DEFAULT ''"),
-            ("frete", "TEXT DEFAULT ''"),
-            ("prazo_entrega", "TEXT DEFAULT ''"),
-        ]
-        for col, tipo in novas_col_itens:
-            try:
-                conn.execute(f"ALTER TABLE cotacao_itens ADD COLUMN {col} {tipo}")
-            except Exception:
-                pass
+                if IS_POSTGRES:
+                    conn.rollback()
 
         conn.commit()
     finally:
         conn.close()
 
 
-@app.on_event("startup")
-def on_startup() -> None:
-    _init_db()
+_init_db()
 
-
-# ==============================================================================
-# EXTRAÇÃO DE TEXTO + OCR LOCAL GRATUITO
-# ==============================================================================
-
-def _pre_processar_imagem_ocr(img: Any) -> Any:
-    if Image is None:
-        return img
-    gray = ImageOps.grayscale(img)
-    if ImageEnhance is not None:
-        gray = ImageEnhance.Contrast(gray).enhance(1.6)
-        gray = ImageEnhance.Sharpness(gray).enhance(1.4)
-    if ImageFilter is not None:
-        gray = gray.filter(ImageFilter.MedianFilter(size=3))
-    return gray
-
-
-def _ocr_pagina_pdf(pdf_bytes: bytes, page_index: int) -> str:
-    if pdfium is None or pytesseract is None or Image is None:
-        return ""
-    doc = None
-    page = None
-    bitmap = None
-    try:
-        doc = pdfium.PdfDocument(pdf_bytes)
-        if page_index < 0 or page_index >= len(doc):
-            return ""
-        page = doc[page_index]
-        # Escala ~200 DPI (72 * 2.78) para boa nitidez sem estourar memória
-        bitmap = page.render(scale=2.78)
-        pil_img = bitmap.to_pil()
-        processada = _pre_processar_imagem_ocr(pil_img)
-        config = "--psm 6"
-        try:
-            return pytesseract.image_to_string(processada, lang=OCR_LANG, config=config) or ""
-        except Exception:
-            try:
-                return pytesseract.image_to_string(processada, lang="eng", config=config) or ""
-            except Exception:
-                return pytesseract.image_to_string(processada, config=config) or ""
-    except Exception:
-        return ""
-    finally:
-        for obj in (bitmap, page, doc):
-            if obj is not None and hasattr(obj, "close"):
-                try:
-                    obj.close()
-                except Exception:
-                    pass
-
-
-def _extrair_tabelas_pdfplumber(pdf_bytes: bytes) -> List[str]:
-    if pdfplumber is None:
-        return []
-    linhas_tabela: List[str] = []
-    try:
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            for p_idx, page in enumerate(pdf.pages, start=1):
-                tabelas = page.extract_tables() or []
-                for t_idx, tabela in enumerate(tabelas, start=1):
-                    linhas_tabela.append(f"[TABELA PÁG {p_idx}.{t_idx}]")
-                    for row in tabela:
-                        celulas = [re.sub(r"\s+", " ", (c or "").strip()) for c in row]
-                        if any(celulas):
-                            linhas_tabela.append(" | ".join(celulas))
-    except Exception:
-        return []
-    return linhas_tabela
-
-
-def extrair_texto_pdf_completo(pdf_bytes: bytes) -> Dict[str, Any]:
-    if not pdf_bytes:
-        return {"texto": "", "paginas": [], "metodo": "vazio", "ocr_usado": False}
-
-    paginas_texto: List[Dict[str, Any]] = []
-    metodos_usados: List[str] = []
-    ocr_usado = False
-    num_paginas = 0
-
-    reader = None
-    if PdfReader is not None:
-        try:
-            reader = PdfReader(io.BytesIO(pdf_bytes))
-            num_paginas = len(reader.pages)
-        except Exception:
-            reader = None
-
-    if num_paginas == 0 and pdfium is not None:
-        doc = None
-        try:
-            doc = pdfium.PdfDocument(pdf_bytes)
-            num_paginas = len(doc)
-        except Exception:
-            num_paginas = 0
-        finally:
-            if doc is not None and hasattr(doc, "close"):
-                try:
-                    doc.close()
-                except Exception:
-                    pass
-
-    for idx in range(num_paginas):
-        texto_nat = ""
-        if reader is not None:
-            try:
-                page_obj = reader.pages[idx]
-                try:
-                    texto_nat = page_obj.extract_text(extraction_mode="layout") or ""
-                except TypeError:
-                    texto_nat = page_obj.extract_text() or ""
-            except Exception:
-                texto_nat = ""
-
-        limpo_nat = re.sub(r"\s+", " ", texto_nat).strip()
-        if len(limpo_nat) >= 35:
-            paginas_texto.append({"pagina": idx + 1, "origem": "texto", "texto": texto_nat})
-            if "pypdf" not in metodos_usados:
-                metodos_usados.append("pypdf")
-        else:
-            texto_ocr = _ocr_pagina_pdf(pdf_bytes, idx)
-            if texto_ocr.strip():
-                ocr_usado = True
-                paginas_texto.append({"pagina": idx + 1, "origem": "ocr", "texto": texto_ocr})
-                if "ocr_tesseract" not in metodos_usados:
-                    metodos_usados.append("ocr_tesseract")
-            else:
-                paginas_texto.append({"pagina": idx + 1, "origem": "texto_fraco", "texto": texto_nat})
-
-    partes_finais: List[str] = []
-    for p in paginas_texto:
-        partes_finais.append(f"--- PÁGINA {p['pagina']} ({p['origem'].upper()}) ---\n{p['texto']}")
-
-    extras_tabela = _extrair_tabelas_pdfplumber(pdf_bytes)
-    if extras_tabela:
-        metodos_usados.append("pdfplumber")
-        partes_finais.append("--- TABELAS ESTRUTURADAS ---\n" + "\n".join(extras_tabela))
-
-    texto_completo = "\n\n".join(partes_finais).strip()
-    return {
-        "texto": texto_completo,
-        "paginas": paginas_texto,
-        "metodo": "+".join(metodos_usados) if metodos_usados else "indisponivel",
-        "ocr_usado": ocr_usado,
-    }
-
-
-# ==============================================================================
-# CLASSIFICAÇÃO TÉCNICA E PROTEÇÃO CONTRA MATCH ERRADO
-# ==============================================================================
-
-GRUPOS_TECNICOS: Dict[str, List[str]] = {
-    "medicao_vazao_instrumentacao": [
-        "medidor", "vazao", "eletromagnetico", "waterflux", "krohne", "promag",
-        "endress", "transmissor", "sensor", "instrumentacao", "tag", "vazao",
-        "ultrassonico", "rotametro", "pressao", "manometro", "hidrometro",
-    ],
-    "tubos_conexoes_hidraulica": [
-        "tubo", "conexao", "conexoes", "luva", "joelho", "curva", "te ", "tee",
-        "flange", "valvula", "registro", "gaveta", "retencao", "borboleta",
-        "pvc", "pead", "hdpe", "ferro fundido", "ductil", "aco carbono", "jei",
-        "esgoto", "rede de agua", "dn ", "de ", "pn10", "pn16", "pn25",
-    ],
-    "eletrica_automacao": [
-        "cabo", "disjuntor", "contator", "painel", "quadro", "rele", "transformador",
-        "inversor", "clp", "plc", "comando", "tensao", "220v", "380v", "440v", "24v",
-        "ip65", "ip67", "ip68",
-    ],
-}
-
-
-def _detectar_grupo_tecnico(texto: str) -> Optional[str]:
-    norm = f" {_normalizar_texto(texto)} "
-    pontuacoes: Dict[str, int] = {}
-    for grupo, palavras in GRUPOS_TECNICOS.items():
-        pts = sum(1 for p in palavras if p in norm)
-        if pts > 0:
-            pontuacoes[grupo] = pts
-    if not pontuacoes:
-        return None
-    melhor = max(pontuacoes.items(), key=lambda x: x[1])
-    return melhor[0]
-
-
-def _sao_compativeis_tecnicamente(desc_cotacao: str, desc_material: str, cat_material: str = "") -> Tuple[bool, str]:
-    g_cot = _detectar_grupo_tecnico(desc_cotacao)
-    g_mat = _detectar_grupo_tecnico(f"{desc_material} {cat_material}")
-
-    if g_cot and g_mat and g_cot != g_mat:
-        return False, f"Incompatibilidade técnica: item parece '{g_cot}' e material cadastrado é '{g_mat}'."
-
-    # Bloqueio específico: medidor/instrumentação não pode virar tubo PVC / esgoto
-    if g_cot == "medicao_vazao_instrumentacao" and any(
-        k in _normalizar_texto(desc_material) for k in ("pvc", "esgoto", "jei", "serie normal")
-    ):
-        return False, "Instrumento/medidor não corresponde a tubulação PVC/esgoto."
-
-    return True, "Compatível"
-
-
-def _extrair_especificacoes_tecnicas(texto: str) -> Dict[str, str]:
-    specs = {
-        "fabricante": "",
-        "modelo": "",
-        "tag": "",
-        "dn": "",
-        "de": "",
-        "pn": "",
-    }
-    if not texto:
-        return specs
-
-    # Fabricantes conhecidos no setor de saneamento / indústria / automação
-    fabricantes = [
-        "KROHNE", "ENDRESS+HAUSER", "ENDRESS", "AVK", "SAINT-GOBAIN", "TIGRE",
-        "AMANCO", "SIEMENS", "SCHNEIDER", "ABB", "WEG", "DANFOSS", "FOXBORO",
-        "HONEYWELL", "CONAUT", "JV TUBOS", "APOLO", "MECA", "BERMAD", "DOROT",
-    ]
-    upper_t = texto.upper()
-    for fab in fabricantes:
-        if re.search(rf"\b{re.escape(fab)}\b", upper_t):
-            specs["fabricante"] = fab
-            break
-
-    # Modelo conhecido (ex.: WATERFLUX 3050W)
-    m_mod = re.search(r"\b(WATERFLUX\s*\d+[A-Z0-9-]*|PROMAG\s*[A-Z0-9-]+)\b", upper_t)
-    if m_mod:
-        specs["modelo"] = re.sub(r"\s+", " ", m_mod.group(1)).strip()
-    else:
-        m_mod2 = re.search(r"\b(?:MOD(?:ELO)?\.?\s*[:\-]?\s*)([A-Z0-9][A-Z0-9._/-]{2,25})\b", upper_t)
-        if m_mod2:
-            specs["modelo"] = m_mod2.group(1).strip()
-
-    # TAG (ex.: FIT-101, FT-01, PT-202)
-    m_tag = re.search(r"\bTAG\s*[:\-]?\s*([A-Z]{1,4}[-_ ]?\d{1,5}[A-Z0-9-]*)\b", upper_t)
-    if m_tag:
-        specs["tag"] = m_tag.group(1).strip()
-
-    # DN
-    m_dn = re.search(r"\bDN\s*[:\-]?\s*(\d{2,4})\s*(?:MM)?\b", upper_t)
-    if m_dn:
-        specs["dn"] = f"DN {m_dn.group(1)}"
-
-    # DE / Ø externo
-    m_de = re.search(r"\b(?:DE|Ø\s*EXT\.?|DIAMETRO\s*EXTERNO)\s*[:\-]?\s*(\d{2,4}(?:[.,]\d+)?)\s*(?:MM)?\b", upper_t)
-    if m_de:
-        specs["de"] = f"DE {m_de.group(1).replace(',', '.')} mm"
-
-    # PN
-    m_pn = re.search(r"\bPN\s*[:\-]?\s*(\d{1,3})\b", upper_t)
-    if m_pn:
-        specs["pn"] = f"PN {m_pn.group(1)}"
-
-    return specs
-
-
-# ==============================================================================
-# PARSER ESTRUTURADO DE COTAÇÕES (INCLUINDO PADRÕES COMO CONAUT)
-# ==============================================================================
-
-def _extrair_cabecalho_cotacao(texto: str) -> Dict[str, str]:
-    cab = {
-        "numero_proposta": "",
-        "fornecedor_nome": "",
-        "data_cotacao": "",
-        "validade": "",
-        "condicao_pagamento": "",
-        "prazo_entrega": "",
-        "frete": "",
-        "impostos": "",
-        "observacoes": "",
-    }
-    if not texto:
-        return cab
-
-    upper_t = texto.upper()
-
-    # Número de proposta (ex.: CONAUT proposta 104189 / Proposta Nº 104189)
-    m_prop = re.search(
-        r"(?:PROPOSTA|ORCAMENTO|COTACAO|N[º°o.]*)\s*(?:N[º°o.]*\s*)?[:\-]?\s*([A-Z0-9/-]{4,20})",
-        upper_t,
-    )
-    if m_prop:
-        cand = m_prop.group(1).strip(" .:-")
-        if cand not in {"DE", "DO", "DA", "COMERCIAL", "TECNICA"}:
-            cab["numero_proposta"] = cand
-
-    # Fornecedor
-    for nome_padrao in ["CONAUT", "AVK", "JV TUBOS", "SAINT-GOBAIN", "TIGRE", "KROHNE"]:
-        if re.search(rf"\b{re.escape(nome_padrao)}\b", upper_t):
-            cab["fornecedor_nome"] = nome_padrao
-            break
-
-    # Data
-    m_data = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", texto)
-    if m_data:
-        cab["data_cotacao"] = m_data.group(1)
-
-    # Frete CIF / FOB
-    if re.search(r"\bCIF\b", upper_t):
-        cab["frete"] = "CIF"
-    elif re.search(r"\bFOB\b", upper_t):
-        cab["frete"] = "FOB"
-
-    # Impostos
-    if "ICMS" in upper_t or "IPI" in upper_t or "IMPOSTO" in upper_t:
-        m_imp = re.search(r"([^\n]*(?:ICMS|IPI|IMPOSTO[S]?|TRIBUTO[S]?)[^\n]*)", texto, flags=re.IGNORECASE)
-        if m_imp:
-            cab["impostos"] = re.sub(r"\s+", " ", m_imp.group(1)).strip()[:140]
-
-    # Prazo de entrega
-    m_prazo = re.search(
-        r"(?:PRAZO\s*(?:DE\s*)?(?:ENTREGA|FORNECIMENTO)|ENTREGA)\s*[:\-]?\s*([^\n\r]{3,70})",
-        texto,
-        flags=re.IGNORECASE,
-    )
-    if m_prazo:
-        cab["prazo_entrega"] = re.sub(r"\s+", " ", m_prazo.group(1)).strip(" .;")
-
-    # Condição de pagamento
-    m_pag = re.search(
-        r"(?:COND(?:ICAO|ICOES)?\s*(?:DE\s*)?PAGAMENTO|PAGAMENTO)\s*[:\-]?\s*([^\n\r]{3,80})",
-        texto,
-        flags=re.IGNORECASE,
-    )
-    if m_pag:
-        cab["condicao_pagamento"] = re.sub(r"\s+", " ", m_pag.group(1)).strip(" .;")
-
-    # Validade
-    m_val = re.search(
-        r"(?:VALIDADE\s*(?:DA\s*PROPOSTA)?)\s*[:\-]?\s*([^\n\r]{3,60})",
-        texto,
-        flags=re.IGNORECASE,
-    )
-    if m_val:
-        cab["validade"] = re.sub(r"\s+", " ", m_val.group(1)).strip(" .;")
-
-    return cab
-
-
-def _montar_item_estruturado(
-    seq: int,
-    descricao: str,
-    quantidade: float,
-    unidade: str,
-    valor_unitario: float,
-    valor_total: Optional[float],
-    cabecalho: Dict[str, str],
-    codigo_fornecedor: str = "",
-) -> Dict[str, Any]:
-    desc_limpa = re.sub(r"\s+", " ", descricao).strip(" -|;")
-    specs = _extrair_especificacoes_tecnicas(desc_limpa)
-
-    qtd = quantidade if quantidade > 0 else 1.0
-    v_unit = valor_unitario if valor_unitario >= 0 else 0.0
-    calc_total = round(qtd * v_unit, 2)
-
-    alertas: List[str] = []
-    if valor_total is not None and valor_total > 0:
-        v_tot = round(valor_total, 2)
-        if calc_total > 0 and abs(calc_total - v_tot) > max(0.05, 0.02 * v_tot):
-            alertas.append(
-                f"Divergência matemática: Qtd ({qtd:g}) x Unit (R$ {v_unit:,.2f}) = R$ {calc_total:,.2f}, mas Total informado é R$ {v_tot:,.2f}."
-            )
-    else:
-        v_tot = calc_total
-
-    if v_unit == 0 and v_tot == 0:
-        alertas.append("Valor unitário e valor total não identificados com clareza.")
-
-    if len(desc_limpa) < 8:
-        alertas.append("Descrição técnica curta; conferir texto original do PDF.")
-
-    confianca = "ALTA"
-    if alertas:
-        confianca = "BAIXA" if (v_unit == 0 and v_tot == 0) else "MEDIA"
-
-    return {
-        "item_seq": seq,
-        "codigo_fornecedor": codigo_fornecedor,
-        "tag": specs["tag"],
-        "descricao": desc_limpa,
-        "fabricante": specs["fabricante"],
-        "modelo": specs["modelo"],
-        "dn": specs["dn"],
-        "de": specs["de"],
-        "pn": specs["pn"],
-        "unidade": (unidade or "UN").upper(),
-        "quantidade": qtd,
-        "valor_unitario": v_unit,
-        "valor_total": v_tot,
-        "impostos": cabecalho.get("impostos", ""),
-        "frete": cabecalho.get("frete", ""),
-        "prazo_entrega": cabecalho.get("prazo_entrega", ""),
-        "confianca": confianca,
-        "alertas": alertas,
-        "match_material_id": None,
-        "match_material_nome": "",
-        "match_bloqueado_motivo": "",
-        "acao_sugerida": "REVISAR_OU_CRIAR_MATERIAL",
-    }
-
-
-def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
-    cabecalho = _extrair_cabecalho_cotacao(texto)
-    itens: List[Dict[str, Any]] = []
-
-    linhas_raw = [re.sub(r"[ \t]+", " ", l).strip() for l in (texto or "").splitlines()]
-    linhas = [
-        l for l in linhas_raw
-        if l and not re.match(r"^---\s*(PÁGINA|TABELAS ESTRUTURADAS)", l, flags=re.IGNORECASE)
-    ]
-
-    # Padrão de linhas tabulares ou pipe/espaço com valores monetários e quantidade
-    padrao_moeda = re.compile(
-        r"(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*,\d{2}|\d+(?:[.,]\d{2}))"
-    )
-    padrao_unid = re.compile(
-        r"\b(UN|UND|PC|PÇ|M|MT|M2|M²|M3|M³|KG|JG|CJ|CX|RL|BR|VB|GL|L)\b",
-        re.IGNORECASE,
-    )
-
-    buffer_desc: List[str] = []
-    seq = 0
-
-    for linha in linhas:
-        # Ignora cabeçalhos comuns de tabela
-        if re.fullmatch(
-            r"(?:ITEM|SEQ|COD(?:IGO)?|DESCRICAO|DESCRIÇÃO|QTD|QTDE|QUANTIDADE|UN|UND|VL\.?\s*UNIT\.?|VALOR\s*UNIT(?:ARIO)?|TOTAL|VALOR\s*TOTAL|\|?\s*)+",
-            linha.upper(),
-        ):
-            continue
-
-        valores_num = [_parse_numero_br(m.group(1)) for m in padrao_moeda.finditer(linha)]
-        valores_num = [v for v in valores_num if v is not None]
-
-        m_un = padrao_unid.search(linha)
-        has_valores_financeiros = len(valores_num) >= 2 or (len(valores_num) == 1 and m_un is not None)
-
-        if has_valores_financeiros:
-            seq += 1
-            # Tenta extrair quantidade antes da unidade ou antes dos preços
-            qtd = 1.0
-            unid = m_un.group(1).upper() if m_un else "UN"
-
-            if m_un:
-                antes_un = linha[: m_un.start()]
-                nums_antes = re.findall(r"\b(\d+(?:[.,]\d+)?)\b", antes_un)
-                if nums_antes:
-                    q_cand = _parse_numero_br(nums_antes[-1])
-                    if q_cand and 0 < q_cand < 1_000_000:
-                        qtd = q_cand
-
-            # Valores monetários: normalmente o penúltimo é unitário e o último é total (ou vice-versa)
-            v_unit = 0.0
-            v_tot: Optional[float] = None
-            if len(valores_num) >= 2:
-                v_unit = float(valores_num[-2])
-                v_tot = float(valores_num[-1])
-                if qtd > 1 and abs(v_unit - qtd) < 0.001 and len(valores_num) >= 3:
-                    v_unit = float(valores_num[-3])
-            elif len(valores_num) == 1:
-                v_tot = float(valores_num[0])
-                v_unit = round(v_tot / qtd, 2) if qtd > 0 else v_tot
-
-            # Remove trechos monetários finais e unidade da descrição
-            desc_linha = padrao_moeda.sub("", linha)
-            if m_un:
-                desc_linha = re.sub(
-                    rf"\b\d+(?:[.,]\d+)?\s*{re.escape(m_un.group(0))}\b",
-                    "",
-                    desc_linha,
-                    flags=re.IGNORECASE,
-                )
-            desc_linha = desc_linha.replace("|", " ").strip(" -;:")
-
-            desc_completa = " ".join(buffer_desc + [desc_linha]).strip()
-            buffer_desc = []
-
-            if len(desc_completa) >= 4:
-                itens.append(
-                    _montar_item_estruturado(
-                        seq=seq,
-                        descricao=desc_completa,
-                        quantidade=qtd,
-                        unidade=unid,
-                        valor_unitario=v_unit,
-                        valor_total=v_tot,
-                        cabecalho=cabecalho,
-                    )
-                )
-        else:
-            # Acumula linha descritiva se parecer continuação técnica ou de item
-            if len(linha) >= 3 and not re.match(r"^(PAGINA|PÁG\.?|CNPJ|TELEFONE|FONE|E-?MAIL|ENDERECO|ENDEREÇO|CEP)\b", linha.upper()):
-                buffer_desc.append(linha)
-                if len(buffer_desc) > 4:
-                    buffer_desc.pop(0)
-
-    valor_total_proposta = round(sum(float(i.get("valor_total") or 0.0) for i in itens), 2)
-    if valor_total_proposta == 0.0:
-        # Tenta localizar total geral explícito no rodapé
-        m_tot_geral = re.search(
-            r"(?:VALOR\s*TOTAL\s*(?:GERAL|DA\s*PROPOSTA)?|TOTAL\s*GERAL|TOTAL\s*LIQUIDO)\s*[:\-]?\s*R?\$?\s*([\d.,]+)",
-            texto or "",
-            flags=re.IGNORECASE,
-        )
-        if m_tot_geral:
-            v_g = _parse_numero_br(m_tot_geral.group(1))
-            if v_g:
-                valor_total_proposta = round(v_g, 2)
-
-    return {
-        "cabecalho": cabecalho,
-        "itens": itens,
-        "valor_total_estimado": valor_total_proposta,
-    }
-
-
-def _enriquecer_itens_com_catalogo(conn: _DBConnectionWrapper, itens: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT id, codigo, descricao, unidade, categoria, fabricante, modelo, dn, de, pn FROM materiais WHERE ativo = 1"
-    ).fetchall()
-    materiais = _rows_to_list(rows)
-
-    enriquecidos: List[Dict[str, Any]] = []
-    for item in itens:
-        it = dict(item)
-        desc_norm = _normalizar_texto(it.get("descricao", ""))
-        tokens_item = {t for t in re.findall(r"[a-z0-9]{3,}", desc_norm) if t not in {"para", "com", "tipo", "classe", "item"}}
-
-        melhor_mat: Optional[Dict[str, Any]] = None
-        melhor_score = 0.0
-        motivo_bloqueio = ""
-
-        for mat in materiais:
-            mat_desc = mat.get("descricao") or ""
-            mat_cat = mat.get("categoria") or ""
-            compativel, motivo = _sao_compativeis_tecnicamente(it.get("descricao", ""), mat_desc, mat_cat)
-            if not compativel:
-                if not motivo_bloqueio:
-                    motivo_bloqueio = motivo
-                continue
-
-            mat_norm = _normalizar_texto(mat_desc)
-            if desc_norm and desc_norm == mat_norm:
-                melhor_mat = mat
-                melhor_score = 1.0
-                break
-
-            tokens_mat = {t for t in re.findall(r"[a-z0-9]{3,}", mat_norm) if t not in {"para", "com", "tipo", "classe", "item"}}
-            if tokens_item and tokens_mat:
-                inter = len(tokens_item.intersection(tokens_mat))
-                union = len(tokens_item.union(tokens_mat))
-                score = inter / max(1, union)
-                if score > melhor_score:
-                    melhor_score = score
-                    melhor_mat = mat
-
-        if melhor_mat is not None and melhor_score >= 0.45:
-            it["match_material_id"] = melhor_mat["id"]
-            it["match_material_nome"] = melhor_mat["descricao"]
-            it["acao_sugerida"] = "VINCULAR_EXISTENTE"
-        else:
-            it["match_material_id"] = None
-            it["match_material_nome"] = ""
-            it["acao_sugerida"] = "CRIAR_NOVO_MATERIAL"
-            if motivo_bloqueio:
-                it["match_bloqueado_motivo"] = motivo_bloqueio
-                alertas = list(it.get("alertas") or [])
-                alertas.append(f"Proteção de catálogo ativada: {motivo_bloqueio}")
-                it["alertas"] = alertas
-                it["confianca"] = "BAIXA"
-
-        enriquecidos.append(it)
-    return enriquecidos
-
-
-# ==============================================================================
-# MODELOS PYDANTIC
-# ==============================================================================
 
 class MaterialIn(BaseModel):
     codigo: Optional[str] = None
-    descricao: str
+    nome: str
     unidade: str = "UN"
-    categoria: str = ""
-    fabricante: str = ""
-    modelo: str = ""
-    dn: str = ""
-    de: str = ""
-    pn: str = ""
-    norma: str = ""
-    ativo: int = 1
+    grupo_tecnico: Optional[str] = None
+    especificacao: Optional[str] = None
 
 
 class FornecedorIn(BaseModel):
     nome: str
-    cnpj: str = ""
-    contato: str = ""
-    email: str = ""
-    telefone: str = ""
-    cidade_uf: str = ""
-    observacoes: str = ""
-    ativo: int = 1
+    cnpj: Optional[str] = None
+    email: Optional[str] = None
+    telefone: Optional[str] = None
 
 
-class ItemImportacaoIn(BaseModel):
-    item_seq: Optional[int] = None
+class CabecalhoCotacao(BaseModel):
+    fornecedor: Optional[str] = ""
+    numero: Optional[str] = ""
+    data_emissao: Optional[str] = ""
+    observacoes: Optional[str] = ""
+
+
+class ItemImportacao(BaseModel):
     material_id: Optional[int] = None
-    criar_material: bool = False
-    codigo_fornecedor: str = ""
-    tag: str = ""
+    criar_novo_material: bool = False
+    aprovado_revisado: bool = False
     descricao: str
-    fabricante: str = ""
-    modelo: str = ""
-    dn: str = ""
-    de: str = ""
-    pn: str = ""
-    unidade: str = "UN"
+    fabricante: Optional[str] = None
+    modelo: Optional[str] = None
+    tag: Optional[str] = None
+    dn: Optional[str] = None
+    de: Optional[str] = None
+    pn: Optional[str] = None
     quantidade: float = 1.0
+    unidade: str = "UN"
     valor_unitario: float = 0.0
-    valor_total: Optional[float] = None
-    impostos: str = ""
-    frete: str = ""
-    prazo_entrega: str = ""
-    observacoes: str = ""
-    confirmado_revisao: bool = False
+    valor_total: float = 0.0
+    grupo_tecnico: Optional[str] = None
 
 
-class ImportarCotacaoIn(BaseModel):
-    numero_proposta: str = ""
-    fornecedor_id: Optional[int] = None
-    fornecedor_nome: str = ""
-    data_cotacao: str = ""
-    validade: str = ""
-    condicao_pagamento: str = ""
-    prazo_entrega: str = ""
-    frete: str = ""
-    impostos: str = ""
-    observacoes: str = ""
-    arquivo_nome: str = ""
-    arquivo_base64: str = ""
+class ImportarCotacaoJsonIn(BaseModel):
+    cabecalho: CabecalhoCotacao = Field(default_factory=CabecalhoCotacao)
+    hash_arquivo: Optional[str] = None
+    nome_arquivo: Optional[str] = None
     permitir_duplicado: bool = False
-    itens: List[ItemImportacaoIn] = Field(default_factory=list)
+    itens: List[ItemImportacao] = Field(default_factory=list)
 
 
-class TextoDebugIn(BaseModel):
-    texto: str
-    nome_arquivo: str = "texto_colado.pdf"
+def classificar_grupo_tecnico(texto: str) -> Optional[str]:
+    t = (texto or "").lower()
+    if any(
+        k in t
+        for k in [
+            "vazao",
+            "vazão",
+            "hidrometro",
+            "hidrômetro",
+            "eletromagnetico",
+            "eletromagnético",
+            "ultrassonico",
+            "ultrassônico",
+            "pressao",
+            "pressão",
+            "transmissor",
+            "manometro",
+            "manômetro",
+            "sensor",
+            "piezometro",
+            "piezômetro",
+            "inclinometro",
+            "inclinômetro",
+            "instrumentacao",
+            "instrumentação",
+            "nivel",
+            "nível",
+        ]
+    ):
+        return "medicao_vazao_instrumentacao"
+
+    if any(
+        k in t
+        for k in [
+            "tubo",
+            "conexao",
+            "conexão",
+            "flange",
+            "valvula",
+            "válvula",
+            "curva",
+            "joelho",
+            "luva",
+            "registro",
+            "pvc",
+            "pead",
+            "aco carbono",
+            "aço carbono",
+            "ferro fundido",
+            "dn ",
+            "pn ",
+            "hidraulica",
+            "hidráulica",
+        ]
+    ):
+        return "tubos_conexoes_hidraulica"
+
+    if any(
+        k in t
+        for k in [
+            "cabo",
+            "disjuntor",
+            "contator",
+            "painel",
+            "clp",
+            "ihm",
+            "rele",
+            "relé",
+            "transformador",
+            "inversor",
+            "comando",
+            "automacao",
+            "automação",
+            "eletrica",
+            "elétrica",
+            "borne",
+        ]
+    ):
+        return "eletrica_automacao"
+
+    return None
 
 
-# ==============================================================================
-# ROTAS DE SAÚDE, MATERIAIS, FORNECEDORES E COTAÇÕES
-# ==============================================================================
+def extrair_especificacoes_tecnicas(desc: str) -> Dict[str, Optional[str]]:
+    texto = desc or ""
+    dn_match = re.search(r"\bDN\s*[-:]?\s*(\d{2,4})\b", texto, re.IGNORECASE)
+    de_match = re.search(r"\bDE\s*[-:]?\s*(\d{2,4}(?:[.,]\d+)?)\b", texto, re.IGNORECASE)
+    pn_match = re.search(r"\bPN\s*[-:]?\s*(\d{1,3})\b", texto, re.IGNORECASE)
+    tag_match = re.search(r"\bTAG\s*[-:]?\s*([A-Z0-9_-]{2,20})\b", texto, re.IGNORECASE)
+    fab_match = re.search(
+        r"\b(?:FAB(?:RICANTE)?|MARCA)\s*[:\-]\s*([A-Za-z0-9À-ÿ &.-]{2,35})",
+        texto,
+        re.IGNORECASE,
+    )
+    mod_match = re.search(
+        r"\b(?:MOD(?:ELO)?|REF(?:ERENCIA|ERÊNCIA)?)\s*[:\-]\s*([A-Za-z0-9À-ÿ/._-]{2,35})",
+        texto,
+        re.IGNORECASE,
+    )
 
-@app.get("/api/health")
-def health() -> Dict[str, Any]:
     return {
-        "status": "ok",
-        "banco": "postgres" if USE_POSTGRES else "sqlite",
-        "ocr_disponivel": bool(pdfium is not None and pytesseract is not None and Image is not None),
-        "pdfplumber_disponivel": bool(pdfplumber is not None),
+        "fabricante": fab_match.group(1).strip() if fab_match else None,
+        "modelo": mod_match.group(1).strip() if mod_match else None,
+        "tag": tag_match.group(1).strip().upper() if tag_match else None,
+        "dn": dn_match.group(1).strip() if dn_match else None,
+        "de": de_match.group(1).replace(",", ".").strip() if de_match else None,
+        "pn": pn_match.group(1).strip() if pn_match else None,
     }
 
 
-@app.get("/api/materiais")
-def listar_materiais(q: str = Query(default="")) -> List[Dict[str, Any]]:
-    conn = _get_db()
+def _parse_float_br(raw: str) -> float:
+    s = (raw or "").strip().replace("R$", "").replace(" ", "")
+    if not s:
+        return 0.0
+    if "," in s and "." in s:
+        s = s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".")
     try:
-        if q.strip():
-            like = f"%{q.strip()}%"
-            rows = conn.execute(
-                """
-                SELECT * FROM materiais
-                WHERE ativo = 1 AND (descricao LIKE ? OR codigo LIKE ? OR categoria LIKE ? OR fabricante LIKE ? OR modelo LIKE ?)
-                ORDER BY id DESC
-                """,
-                (like, like, like, like, like),
-            ).fetchall()
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def extrair_texto_pdf(pdf_bytes: bytes) -> Tuple[str, str]:
+    textos: List[str] = []
+    metodo = "pypdf"
+
+    if PdfReader is not None:
+        try:
+            reader = PdfReader(io.BytesIO(pdf_bytes))
+            for page in reader.pages:
+                t = page.extract_text() or ""
+                if t.strip():
+                    textos.append(t)
+        except Exception:
+            pass
+
+    texto_nativo = "\n".join(textos).strip()
+
+    if len(texto_nativo) < 40 and pdfium is not None and Image is not None and pytesseract is not None:
+        try:
+            ocr_paginas: List[str] = []
+            doc = pdfium.PdfDocument(pdf_bytes)
+            for i in range(len(doc)):
+                page = doc[i]
+                bitmap = page.render(scale=2.0)
+                pil_img = bitmap.to_pil()
+                ocr_txt = pytesseract.image_to_string(pil_img, lang="por+eng") or ""
+                if ocr_txt.strip():
+                    ocr_paginas.append(ocr_txt)
+            if ocr_paginas:
+                texto_nativo = "\n".join(ocr_paginas).strip()
+                metodo = "ocr"
+        except Exception:
+            pass
+
+    if pdfplumber is not None:
+        try:
+            linhas_tab: List[str] = []
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                for page in pdf.pages:
+                    for tabela in page.extract_tables() or []:
+                        for row in tabela:
+                            limpos = [re.sub(r"\s+", " ", (c or "")).strip() for c in row if (c or "").strip()]
+                            if limpos:
+                                linhas_tab.append(" | ".join(limpos))
+            if linhas_tab:
+                texto_nativo = f"{texto_nativo}\n\n[TABELAS]\n" + "\n".join(linhas_tab)
+                metodo = f"{metodo}+pdfplumber"
+        except Exception:
+            pass
+
+    return texto_nativo.strip(), metodo
+
+
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9])(\d{1,3}(?:[.\s]\d{3})*(?:,\d{1,4})|\d+(?:[.,]\d{1,4})?)(?![A-Za-z0-9])")
+_UNID_RE = re.compile(r"\b(UN|UND|PC|PÇ|KG|G|M|M2|M3|CJ|JG|CX|PC|LT|L|BAR|VB|BR|RL|ROLO|TON|T)\b", re.IGNORECASE)
+
+
+def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
+    linhas = [re.sub(r"\s+", " ", ln).strip() for ln in (texto or "").splitlines() if ln.strip()]
+
+    fornecedor = ""
+    numero = ""
+    data_emissao = ""
+
+    for ln in linhas[:25]:
+        if not numero:
+            m_num = re.search(
+                r"(?:COT(?:A[ÇC][AÃ]O)?|PROPOSTA|OR[ÇC]AMENTO|PEDIDO)\s*(?:N[º°o.]?|#|:)?\s*([A-Z0-9./_-]{2,25})",
+                ln,
+                re.IGNORECASE,
+            )
+            if m_num:
+                numero = m_num.group(1).strip()
+
+        if not data_emissao:
+            m_dt = re.search(r"\b(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})\b", ln)
+            if m_dt:
+                data_emissao = m_dt.group(1).strip()
+
+        if not fornecedor:
+            m_forn = re.search(
+                r"(?:FORNECEDOR|EMPRESA|RAZ[AÃ]O\s+SOCIAL|PROPONENTE)\s*[:\-]\s*(.+)",
+                ln,
+                re.IGNORECASE,
+            )
+            if m_forn:
+                fornecedor = m_forn.group(1).strip()[:120]
+
+    itens: List[Dict[str, Any]] = []
+    ignorar_palavras = (
+        "subtotal",
+        "total geral",
+        "valor total",
+        "condicoes de pagamento",
+        "condições de pagamento",
+        "prazo de entrega",
+        "validade da proposta",
+        "observacoes",
+        "observações",
+        "frete",
+        "impostos",
+        "icms",
+        "ipi",
+        "[tabelas]",
+    )
+
+    for ln in linhas:
+        low = ln.lower()
+        if any(p in low for p in ignorar_palavras):
+            continue
+
+        nums = [_parse_float_br(m.group(1)) for m in _NUM_RE.finditer(ln)]
+        if len(nums) < 2:
+            continue
+
+        unidade = "UN"
+        m_un = _UNID_RE.search(ln)
+        if m_un:
+            unidade = m_un.group(1).upper()
+            if unidade == "PÇ":
+                unidade = "PC"
+            elif unidade == "UND":
+                unidade = "UN"
+
+        qtd = nums[0] if nums[0] > 0 else 1.0
+        if len(nums) >= 2:
+            v_unit = nums[-2]
+            v_total = nums[-1]
+            if qtd > 0 and v_unit > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
+                if len(nums) >= 3 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
+                    qtd = nums[-3]
+                    v_unit = nums[-2]
+                elif v_total == 0 and v_unit > 0:
+                    v_total = round(qtd * v_unit, 4)
         else:
-            rows = conn.execute("SELECT * FROM materiais WHERE ativo = 1 ORDER BY id DESC").fetchall()
-        return _rows_to_list(rows)
+            v_unit = nums[-1]
+            v_total = round(qtd * v_unit, 4)
+
+        desc_limpa = _NUM_RE.sub(" ", ln)
+        desc_limpa = re.sub(r"\bR\$\s*", " ", desc_limpa, flags=re.IGNORECASE)
+        desc_limpa = re.sub(r"\s*\|\s*", " ", desc_limpa)
+        desc_limpa = re.sub(r"\s+", " ", desc_limpa).strip(" -|;:")
+
+        if len(desc_limpa) < 4:
+            continue
+
+        specs = extrair_especificacoes_tecnicas(desc_limpa)
+        grupo = classificar_grupo_tecnico(desc_limpa)
+
+        itens.append(
+            {
+                "descricao": desc_limpa,
+                "fabricante": specs["fabricante"],
+                "modelo": specs["modelo"],
+                "tag": specs["tag"],
+                "dn": specs["dn"],
+                "de": specs["de"],
+                "pn": specs["pn"],
+                "quantidade": qtd,
+                "unidade": unidade,
+                "valor_unitario": v_unit,
+                "valor_total": v_total,
+                "grupo_tecnico": grupo,
+                "material_id": None,
+                "criar_novo_material": False,
+                "aprovado_revisado": False,
+                "bloqueio_tecnico": False,
+                "alerta": v_total <= 0 and v_unit <= 0,
+            }
+        )
+
+    return {
+        "cabecalho": {
+            "fornecedor": fornecedor,
+            "numero": numero,
+            "data_emissao": data_emissao,
+            "observacoes": "",
+        },
+        "itens": itens,
+    }
+
+
+def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List[Dict[str, Any]]) -> None:
+    for item in itens:
+        desc_low = (item.get("descricao") or "").lower()
+        grupo_item = item.get("grupo_tecnico") or classificar_grupo_tecnico(desc_low)
+        item["grupo_tecnico"] = grupo_item
+
+        melhor_id = None
+        melhor_score = 0
+        grupo_incompativel = False
+
+        for m in materiais:
+            nome_m = (m.get("nome") or "").lower()
+            spec_m = (m.get("especificacao") or "").lower()
+            alvo = f"{nome_m} {spec_m}".strip()
+            grupo_m = m.get("grupo_tecnico") or classificar_grupo_tecnico(alvo)
+
+            palavras_item = [p for p in re.findall(r"[a-z0-9]{3,}", desc_low)]
+            if not palavras_item:
+                continue
+            matches = sum(1 for p in set(palavras_item) if p in alvo)
+            score = matches / max(1, len(set(palavras_item)))
+
+            if grupo_item and grupo_m and grupo_item != grupo_m and score >= 0.35:
+                grupo_incompativel = True
+                continue
+
+            if score > melhor_score and score >= 0.45:
+                melhor_score = score
+                melhor_id = m.get("id")
+
+        item["material_id"] = melhor_id
+        item["bloqueio_tecnico"] = grupo_incompativel and melhor_id is None
+        item["alerta"] = bool(
+            item.get("alerta")
+            or (item.get("valor_total", 0) <= 0 and item.get("valor_unitario", 0) <= 0)
+            or item["bloqueio_tecnico"]
+        )
+
+
+def _verificar_duplicidade(
+    conn,
+    hash_arquivo: Optional[str],
+    numero: Optional[str],
+    fornecedor: Optional[str],
+) -> Tuple[bool, Optional[str]]:
+    cur = conn.cursor()
+    if hash_arquivo:
+        cur.execute(_sql("SELECT id, numero, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"), (hash_arquivo,))
+        row = cur.fetchone()
+        if row:
+            r = dict(row) if not IS_POSTGRES else dict(zip([d[0] for d in cur.description], row))
+            return True, f"Arquivo já importado na cotação #{r['id']} ({r.get('numero') or 'sem número'})."
+
+    if numero and fornecedor:
+        cur.execute(
+            _sql(
+                """
+                SELECT id, numero, fornecedor_nome
+                FROM cotacoes
+                WHERE LOWER(TRIM(numero)) = LOWER(TRIM(?))
+                  AND LOWER(TRIM(fornecedor_nome)) = LOWER(TRIM(?))
+                LIMIT 1
+                """
+            ),
+            (numero, fornecedor),
+        )
+        row = cur.fetchone()
+        if row:
+            r = dict(row) if not IS_POSTGRES else dict(zip([d[0] for d in cur.description], row))
+            return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{r.get('numero')}' (ID #{r['id']})."
+
+    return False, None
+
+
+@app.get("/api/materiais")
+def listar_materiais(q: Optional[str] = None):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            op = "ILIKE" if IS_POSTGRES else "LIKE"
+            cur.execute(
+                _sql(
+                    f"""
+                    SELECT * FROM materiais
+                    WHERE codigo {op} ? OR nome {op} ? OR especificacao {op} ?
+                    ORDER BY id DESC
+                    """
+                ),
+                (like, like, like),
+            )
+        else:
+            cur.execute("SELECT * FROM materiais ORDER BY id DESC")
+        rows = cur.fetchall()
+        return _rows_to_dicts(cur, rows)
     finally:
         conn.close()
 
 
 @app.post("/api/materiais")
-def criar_material(payload: MaterialIn) -> Dict[str, Any]:
-    desc = (payload.descricao or "").strip()
-    if not desc:
-        raise HTTPException(status_code=400, detail="Descrição do material é obrigatória.")
-    cod = (payload.codigo or "").strip() or None
-
-    conn = _get_db()
+def criar_material(payload: MaterialIn):
+    conn = _get_conn()
     try:
-        if cod:
-            existente = conn.execute("SELECT * FROM materiais WHERE codigo = ?", (cod,)).fetchone()
-            if existente:
-                return _row_to_dict(existente)
-
-        if USE_POSTGRES:
-            row = conn.execute(
-                """
-                INSERT INTO materiais (codigo, descricao, unidade, categoria, fabricante, modelo, dn, de, pn, norma, ativo)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING *
-                """,
-                (
-                    cod, desc, (payload.unidade or "UN").upper(), payload.categoria,
-                    payload.fabricante, payload.modelo, payload.dn, payload.de,
-                    payload.pn, payload.norma, payload.ativo,
+        cur = conn.cursor()
+        grupo = payload.grupo_tecnico or classificar_grupo_tecnico(f"{payload.nome} {payload.especificacao or ''}")
+        agora = datetime.utcnow().isoformat()
+        if IS_POSTGRES:
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    RETURNING *
+                    """
                 ),
-            ).fetchone()
+                (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, agora),
+            )
+            row = cur.fetchone()
             conn.commit()
-            return _row_to_dict(row)
+            return _rows_to_dicts(cur, [row])[0]
 
-        cur = conn.execute(
-            """
-            INSERT INTO materiais (codigo, descricao, unidade, categoria, fabricante, modelo, dn, de, pn, norma, ativo)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                cod, desc, (payload.unidade or "UN").upper(), payload.categoria,
-                payload.fabricante, payload.modelo, payload.dn, payload.de,
-                payload.pn, payload.norma, payload.ativo,
+        cur.execute(
+            _sql(
+                """
+                INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """
             ),
+            (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, agora),
         )
+        novo_id = cur.lastrowid
         conn.commit()
-        novo = conn.execute("SELECT * FROM materiais WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return _row_to_dict(novo)
+        cur.execute("SELECT * FROM materiais WHERE id = ?", (novo_id,))
+        return dict(cur.fetchone())
+    finally:
+        conn.close()
+
+
+@app.delete("/api/materiais/{material_id}")
+def excluir_material(material_id: int):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM materiais WHERE id = ?"), (material_id,))
+        conn.commit()
+        return {"ok": True, "id": material_id}
     finally:
         conn.close()
 
 
 @app.get("/api/fornecedores")
-def listar_fornecedores(q: str = Query(default="")) -> List[Dict[str, Any]]:
-    conn = _get_db()
+def listar_fornecedores(q: Optional[str] = None):
+    conn = _get_conn()
     try:
-        if q.strip():
+        cur = conn.cursor()
+        if q and q.strip():
             like = f"%{q.strip()}%"
-            rows = conn.execute(
-                "SELECT * FROM fornecedores WHERE ativo = 1 AND (nome LIKE ? OR cnpj LIKE ? OR cidade_uf LIKE ?) ORDER BY nome ASC",
+            op = "ILIKE" if IS_POSTGRES else "LIKE"
+            cur.execute(
+                _sql(
+                    f"""
+                    SELECT * FROM fornecedores
+                    WHERE nome {op} ? OR cnpj {op} ? OR email {op} ?
+                    ORDER BY id DESC
+                    """
+                ),
                 (like, like, like),
-            ).fetchall()
+            )
         else:
-            rows = conn.execute("SELECT * FROM fornecedores WHERE ativo = 1 ORDER BY nome ASC").fetchall()
-        return _rows_to_list(rows)
+            cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
+        rows = cur.fetchall()
+        return _rows_to_dicts(cur, rows)
     finally:
         conn.close()
 
 
 @app.post("/api/fornecedores")
-def criar_fornecedor(payload: FornecedorIn) -> Dict[str, Any]:
-    nome = (payload.nome or "").strip()
-    if not nome:
-        raise HTTPException(status_code=400, detail="Nome do fornecedor é obrigatório.")
-    conn = _get_db()
+def criar_fornecedor(payload: FornecedorIn):
+    conn = _get_conn()
     try:
-        if USE_POSTGRES:
-            row = conn.execute(
-                """
-                INSERT INTO fornecedores (nome, cnpj, contato, email, telefone, cidade_uf, observacoes, ativo)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING *
-                """,
-                (nome, payload.cnpj, payload.contato, payload.email, payload.telefone, payload.cidade_uf, payload.observacoes, payload.ativo),
-            ).fetchone()
+        cur = conn.cursor()
+        agora = datetime.utcnow().isoformat()
+        if IS_POSTGRES:
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO fornecedores (nome, cnpj, email, telefone, criado_em)
+                    VALUES (?, ?, ?, ?, ?)
+                    RETURNING *
+                    """
+                ),
+                (payload.nome, payload.cnpj, payload.email, payload.telefone, agora),
+            )
+            row = cur.fetchone()
             conn.commit()
-            return _row_to_dict(row)
+            return _rows_to_dicts(cur, [row])[0]
 
-        cur = conn.execute(
-            """
-            INSERT INTO fornecedores (nome, cnpj, contato, email, telefone, cidade_uf, observacoes, ativo)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (nome, payload.cnpj, payload.contato, payload.email, payload.telefone, payload.cidade_uf, payload.observacoes, payload.ativo),
+        cur.execute(
+            _sql(
+                """
+                INSERT INTO fornecedores (nome, cnpj, email, telefone, criado_em)
+                VALUES (?, ?, ?, ?, ?)
+                """
+            ),
+            (payload.nome, payload.cnpj, payload.email, payload.telefone, agora),
         )
+        novo_id = cur.lastrowid
         conn.commit()
-        novo = conn.execute("SELECT * FROM fornecedores WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return _row_to_dict(novo)
+        cur.execute("SELECT * FROM fornecedores WHERE id = ?", (novo_id,))
+        return dict(cur.fetchone())
+    finally:
+        conn.close()
+
+
+@app.delete("/api/fornecedores/{fornecedor_id}")
+def excluir_fornecedor(fornecedor_id: int):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM fornecedores WHERE id = ?"), (fornecedor_id,))
+        conn.commit()
+        return {"ok": True, "id": fornecedor_id}
+    finally:
+        conn.close()
+
+
+@app.get("/api/cotacoes")
+def listar_cotacoes():
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
+        rows = cur.fetchall()
+        return _rows_to_dicts(cur, rows)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/cotacoes/{cotacao_id}")
+def excluir_cotacao(cotacao_id: int):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM cotacao_itens WHERE cotacao_id = ?"), (cotacao_id,))
+        cur.execute(_sql("DELETE FROM cotacoes WHERE id = ?"), (cotacao_id,))
+        conn.commit()
+        return {"ok": True, "id": cotacao_id}
     finally:
         conn.close()
 
 
 @app.post("/api/cotacoes/pdf/preview")
-async def preview_cotacao_pdf(file: UploadFile = File(...)) -> Dict[str, Any]:
-    nome = file.filename or "cotacao.pdf"
-    conteudo = await file.read()
-    if not conteudo:
+async def preview_cotacao_pdf(file: UploadFile = File(...)):
+    if not file:
+        raise HTTPException(status_code=400, detail="Arquivo PDF não enviado.")
+
+    pdf_bytes = await file.read()
+    if not pdf_bytes:
         raise HTTPException(status_code=400, detail="Arquivo PDF vazio.")
 
-    sha256 = hashlib.sha256(conteudo).hexdigest()
-    extracao = extrair_texto_pdf_completo(conteudo)
-    parseado = parsear_cotacao_texto(extracao.get("texto", ""))
+    hash_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
+    texto_extraido, metodo = extrair_texto_pdf(pdf_bytes)
+    parsed = parsear_cotacao_texto(texto_extraido)
+    cab = parsed["cabecalho"]
+    itens = parsed["itens"]
 
-    conn = _get_db()
+    conn = _get_conn()
     try:
-        duplicada = conn.execute(
-            "SELECT id, numero_proposta, fornecedor_nome, criado_em FROM cotacoes WHERE arquivo_hash = ?",
-            (sha256,),
-        ).fetchone()
-        itens_enriquecidos = _enriquecer_itens_com_catalogo(conn, parseado.get("itens", []))
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM materiais")
+        materiais = _rows_to_dicts(cur, cur.fetchall())
+        _enriquecer_sugestoes_materiais(itens, materiais)
+        dup, msg_dup = _verificar_duplicidade(conn, hash_sha256, cab.get("numero"), cab.get("fornecedor"))
     finally:
         conn.close()
 
+    total_estimado = round(sum(float(i.get("valor_total") or 0.0) for i in itens), 2)
+
     return {
-        "arquivo_nome": nome,
-        "sha256": sha256,
-        "duplicada_existente": _row_to_dict(duplicada) if duplicada else None,
-        "metodo_extracao": extracao.get("metodo"),
-        "ocr_usado": extracao.get("ocr_usado"),
-        "cabecalho": parseado.get("cabecalho"),
-        "itens": itens_enriquecidos,
-        "valor_total_estimado": parseado.get("valor_total_estimado", 0.0),
-        "texto_extraido": extracao.get("texto", ""),
+        "nome_arquivo": file.filename,
+        "hash_arquivo": hash_sha256,
+        "metodo_extracao": metodo,
+        "cabecalho": cab,
+        "itens": itens,
+        "valor_total_estimado": total_estimado,
+        "duplicada_existente": dup,
+        "duplicada_mensagem": msg_dup,
+        "texto_preview": texto_extraido[:3000],
     }
-
-
-@app.post("/api/cotacoes/pdf/debug-texto")
-def debug_texto_cotacao(payload: TextoDebugIn) -> Dict[str, Any]:
-    if not (payload.texto or "").strip():
-        raise HTTPException(status_code=400, detail="Informe o texto para simulação.")
-    parseado = parsear_cotacao_texto(payload.texto)
-    conn = _get_db()
-    try:
-        itens_enriquecidos = _enriquecer_itens_com_catalogo(conn, parseado.get("itens", []))
-    finally:
-        conn.close()
-    return {
-        "arquivo_nome": payload.nome_arquivo,
-        "cabecalho": parseado.get("cabecalho"),
-        "itens": itens_enriquecidos,
-        "valor_total_estimado": parseado.get("valor_total_estimado", 0.0),
-    }
-
-
-def _resolver_material_na_importacao(conn: _DBConnectionWrapper, item: ItemImportacaoIn) -> Optional[int]:
-    if item.material_id:
-        row = conn.execute("SELECT id, descricao, categoria FROM materiais WHERE id = ?", (item.material_id,)).fetchone()
-        if row:
-            mat = _row_to_dict(row)
-            ok, motivo = _sao_compativeis_tecnicamente(item.descricao, mat.get("descricao", ""), mat.get("categoria", ""))
-            if not ok and not item.confirmado_revisao:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Item '{item.descricao}' bloqueado por incompatibilidade com material #{mat['id']} ({mat['descricao']}): {motivo}. Marque a confirmação de revisão para forçar.",
-                )
-            return int(mat["id"])
-
-    if item.criar_material:
-        desc = (item.descricao or "").strip()
-        if not desc:
-            return None
-        grupo = _detectar_grupo_tecnico(desc) or ""
-        if USE_POSTGRES:
-            row = conn.execute(
-                """
-                INSERT INTO materiais (descricao, unidade, categoria, fabricante, modelo, dn, de, pn, ativo)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-                RETURNING id
-                """,
-                (
-                    desc, (item.unidade or "UN").upper(), grupo,
-                    item.fabricante, item.modelo, item.dn, item.de, item.pn,
-                ),
-            ).fetchone()
-            return int(_row_to_dict(row)["id"])
-        cur = conn.execute(
-            """
-            INSERT INTO materiais (descricao, unidade, categoria, fabricante, modelo, dn, de, pn, ativo)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
-            """,
-            (
-                desc, (item.unidade or "UN").upper(), grupo,
-                item.fabricante, item.modelo, item.dn, item.de, item.pn,
-            ),
-        )
-        return int(cur.lastrowid)
-
-    return None
 
 
 @app.post("/api/cotacoes/importar-json")
-def importar_cotacao_json(payload: ImportarCotacaoIn) -> Dict[str, Any]:
+def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
     if not payload.itens:
-        raise HTTPException(status_code=400, detail="Nenhum item enviado para importação.")
+        raise HTTPException(status_code=400, detail="A cotação precisa ter ao menos um item.")
 
-    arquivo_hash = ""
-    if payload.arquivo_base64:
-        try:
-            raw_bytes = base64.b64decode(payload.arquivo_base64, validate=False)
-            arquivo_hash = hashlib.sha256(raw_bytes).hexdigest()
-        except Exception:
-            arquivo_hash = ""
+    cab = payload.cabecalho
+    fornecedor_nome = (cab.fornecedor or "Fornecedor não informado").strip()
+    numero = (cab.numero or "").strip()
 
-    conn = _get_db()
+    conn = _get_conn()
     try:
-        if arquivo_hash and not payload.permitir_duplicado:
-            dup = conn.execute(
-                "SELECT id, numero_proposta, fornecedor_nome FROM cotacoes WHERE arquivo_hash = ?",
-                (arquivo_hash,),
-            ).fetchone()
-            if dup:
-                d = _row_to_dict(dup)
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Este arquivo já foi importado na cotação #{d['id']} ({d.get('fornecedor_nome') or 'Sem fornecedor'}). Envie permitir_duplicado=true se desejar importar novamente.",
-                )
+        cur = conn.cursor()
+        dup, msg_dup = _verificar_duplicidade(conn, payload.hash_arquivo, numero, fornecedor_nome)
+        if dup and not payload.permitir_duplicado:
+            raise HTTPException(status_code=409, detail=msg_dup or "Cotação possivelmente duplicada.")
 
-        # Resolve ou cria fornecedor se informado
-        fornecedor_id = payload.fornecedor_id
-        fornecedor_nome = (payload.fornecedor_nome or "").strip()
-        if not fornecedor_id and fornecedor_nome:
-            row_f = conn.execute(
-                "SELECT id, nome FROM fornecedores WHERE LOWER(nome) = LOWER(?)",
-                (fornecedor_nome,),
-            ).fetchone()
-            if row_f:
-                f_dict = _row_to_dict(row_f)
-                fornecedor_id = int(f_dict["id"])
-                fornecedor_nome = f_dict["nome"]
-            else:
-                if USE_POSTGRES:
-                    r_new = conn.execute(
-                        "INSERT INTO fornecedores (nome, ativo) VALUES (?, 1) RETURNING id",
-                        (fornecedor_nome,),
-                    ).fetchone()
-                    fornecedor_id = int(_row_to_dict(r_new)["id"])
-                else:
-                    c_new = conn.execute(
-                        "INSERT INTO fornecedores (nome, ativo) VALUES (?, 1)",
-                        (fornecedor_nome,),
-                    )
-                    fornecedor_id = int(c_new.lastrowid)
+        fornecedor_id = None
+        if fornecedor_nome:
+            cur.execute(_sql("SELECT id FROM fornecedores WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?)) LIMIT 1"), (fornecedor_nome,))
+            f_row = cur.fetchone()
+            if f_row:
+                fornecedor_id = f_row[0] if IS_POSTGRES else f_row["id"]
 
-        itens_calculados: List[Tuple[ItemImportacaoIn, Optional[int], float, float]] = []
+        agora = datetime.utcnow().isoformat()
         total_cotacao = 0.0
+        itens_resolvidos: List[Dict[str, Any]] = []
 
-        for idx, item in enumerate(payload.itens, start=1):
-            desc = (item.descricao or "").strip()
-            if not desc:
-                raise HTTPException(status_code=400, detail=f"Item #{idx} está sem descrição.")
-
+        for item in payload.itens:
             qtd = float(item.quantidade or 0.0)
-            if qtd <= 0:
-                raise HTTPException(status_code=400, detail=f"Item '{desc}' possui quantidade inválida ({qtd}).")
-
             v_unit = float(item.valor_unitario or 0.0)
-            v_tot = float(item.valor_total) if item.valor_total is not None else round(qtd * v_unit, 2)
+            v_total = float(item.valor_total or 0.0)
+            if v_total <= 0 and qtd > 0 and v_unit > 0:
+                v_total = round(qtd * v_unit, 4)
+            elif v_unit <= 0 and qtd > 0 and v_total > 0:
+                v_unit = round(v_total / qtd, 4)
 
-            if v_unit <= 0 and v_tot > 0:
-                v_unit = round(v_tot / qtd, 4)
-
-            if v_tot <= 0 and v_unit > 0:
-                v_tot = round(qtd * v_unit, 2)
-
-            if v_tot <= 0 and not item.confirmado_revisao:
+            if v_total <= 0 and v_unit <= 0:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Item '{desc}' está sem valor financeiro válido. Marque confirmado_revisao=true se for bonificação/amostra.",
+                    detail=f"Item '{item.descricao}' sem valor unitário ou total.",
                 )
 
-            mat_id = _resolver_material_na_importacao(conn, item)
-            itens_calculados.append((item, mat_id, round(v_unit, 4), round(v_tot, 2)))
-            total_cotacao = round(total_cotacao + round(v_tot, 2), 2)
-
-        data_cot = (payload.data_cotacao or "").strip() or datetime.now().strftime("%Y-%m-%d")
-
-        if USE_POSTGRES:
-            row_c = conn.execute(
-                """
-                INSERT INTO cotacoes (
-                    numero_proposta, fornecedor_id, fornecedor_nome, data_cotacao,
-                    validade, condicao_pagamento, prazo_entrega, frete, impostos,
-                    observacoes, valor_total, arquivo_hash, arquivo_nome
+            if item.bloqueio_tecnico and not item.aprovado_revisado:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Item '{item.descricao}' possui bloqueio técnico e não foi marcado como aprovado/revisado.",
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    payload.numero_proposta, fornecedor_id, fornecedor_nome, data_cot,
-                    payload.validade, payload.condicao_pagamento, payload.prazo_entrega,
-                    payload.frete, payload.impostos, payload.observacoes, total_cotacao,
-                    arquivo_hash, payload.arquivo_nome,
+
+            mat_id = item.material_id
+            grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
+
+            if item.criar_novo_material and not mat_id:
+                spec_partes = [
+                    f"Fab: {item.fabricante}" if item.fabricante else "",
+                    f"Mod: {item.modelo}" if item.modelo else "",
+                    f"DN {item.dn}" if item.dn else "",
+                    f"DE {item.de}" if item.de else "",
+                    f"PN {item.pn}" if item.pn else "",
+                ]
+                spec_str = " | ".join([p for p in spec_partes if p]) or None
+
+                if IS_POSTGRES:
+                    cur.execute(
+                        _sql(
+                            """
+                            INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            RETURNING id
+                            """
+                        ),
+                        (item.tag, item.descricao, item.unidade or "UN", grupo, spec_str, agora),
+                    )
+                    mat_id = cur.fetchone()[0]
+                else:
+                    cur.execute(
+                        _sql(
+                            """
+                            INSERT INTO materiais (codigo, nome, unidade, grupo_tecnico, especificacao, criado_em)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """
+                        ),
+                        (item.tag, item.descricao, item.unidade or "UN", grupo, spec_str, agora),
+                    )
+                    mat_id = cur.lastrowid
+
+            total_cotacao += v_total
+            itens_resolvidos.append(
+                {
+                    "material_id": mat_id,
+                    "descricao": item.descricao,
+                    "fabricante": item.fabricante,
+                    "modelo": item.modelo,
+                    "tag": item.tag,
+                    "dn": item.dn,
+                    "de": item.de,
+                    "pn": item.pn,
+                    "quantidade": qtd if qtd > 0 else 1.0,
+                    "unidade": item.unidade or "UN",
+                    "valor_unitario": v_unit,
+                    "valor_total": v_total,
+                    "grupo_tecnico": grupo,
+                }
+            )
+
+        total_cotacao = round(total_cotacao, 2)
+
+        if IS_POSTGRES:
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO cotacoes (
+                        numero, fornecedor_id, fornecedor_nome, data_emissao,
+                        status, observacoes, valor_total, hash_arquivo, nome_arquivo, criado_em
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """
                 ),
-            ).fetchone()
-            cotacao_id = int(_row_to_dict(row_c)["id"])
+                (
+                    numero or None,
+                    fornecedor_id,
+                    fornecedor_nome,
+                    cab.data_emissao or datetime.utcnow().strftime("%Y-%m-%d"),
+                    "Importada",
+                    cab.observacoes or "",
+                    total_cotacao,
+                    payload.hash_arquivo,
+                    payload.nome_arquivo,
+                    agora,
+                ),
+            )
+            cotacao_id = cur.fetchone()[0]
         else:
-            cur_c = conn.execute(
-                """
-                INSERT INTO cotacoes (
-                    numero_proposta, fornecedor_id, fornecedor_nome, data_cotacao,
-                    validade, condicao_pagamento, prazo_entrega, frete, impostos,
-                    observacoes, valor_total, arquivo_hash, arquivo_nome
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO cotacoes (
+                        numero, fornecedor_id, fornecedor_nome, data_emissao,
+                        status, observacoes, valor_total, hash_arquivo, nome_arquivo, criado_em
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                ),
                 (
-                    payload.numero_proposta, fornecedor_id, fornecedor_nome, data_cot,
-                    payload.validade, payload.condicao_pagamento, payload.prazo_entrega,
-                    payload.frete, payload.impostos, payload.observacoes, total_cotacao,
-                    arquivo_hash, payload.arquivo_nome,
+                    numero or None,
+                    fornecedor_id,
+                    fornecedor_nome,
+                    cab.data_emissao or datetime.utcnow().strftime("%Y-%m-%d"),
+                    "Importada",
+                    cab.observacoes or "",
+                    total_cotacao,
+                    payload.hash_arquivo,
+                    payload.nome_arquivo,
+                    agora,
                 ),
             )
-            cotacao_id = int(cur_c.lastrowid)
+            cotacao_id = cur.lastrowid
 
-        for idx, (item, mat_id, v_unit, v_tot) in enumerate(itens_calculados, start=1):
-            seq = item.item_seq or idx
-            conn.execute(
-                """
-                INSERT INTO cotacao_itens (
-                    cotacao_id, material_id, item_seq, codigo_fornecedor, tag,
-                    descricao, fabricante, modelo, dn, de, pn, unidade,
-                    quantidade, valor_unitario, valor_total, impostos, frete,
-                    prazo_entrega, observacoes
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    cotacao_id, mat_id, seq, item.codigo_fornecedor, item.tag,
-                    item.descricao.strip(), item.fabricante, item.modelo, item.dn,
-                    item.de, item.pn, (item.unidade or "UN").upper(),
-                    float(item.quantidade), v_unit, v_tot,
-                    item.impostos or payload.impostos,
-                    item.frete or payload.frete,
-                    item.prazo_entrega or payload.prazo_entrega,
-                    item.observacoes,
+        for ir in itens_resolvidos:
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO cotacao_itens (
+                        cotacao_id, material_id, descricao, fabricante, modelo,
+                        tag, dn, de, pn, quantidade, unidade,
+                        valor_unitario, valor_total, grupo_tecnico
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """
                 ),
-            )
-
-        if payload.arquivo_base64 and payload.arquivo_nome:
-            raw_b = base64.b64decode(payload.arquivo_base64, validate=False)
-            conn.execute(
-                """
-                INSERT INTO anexos (cotacao_id, nome_arquivo, mime_type, tamanho_bytes, sha256, conteudo_base64)
-                VALUES (?, ?, 'application/pdf', ?, ?, ?)
-                """,
-                (cotacao_id, payload.arquivo_nome, len(raw_b), arquivo_hash, payload.arquivo_base64),
+                (
+                    cotacao_id,
+                    ir["material_id"],
+                    ir["descricao"],
+                    ir["fabricante"],
+                    ir["modelo"],
+                    ir["tag"],
+                    ir["dn"],
+                    ir["de"],
+                    ir["pn"],
+                    ir["quantidade"],
+                    ir["unidade"],
+                    ir["valor_unitario"],
+                    ir["valor_total"],
+                    ir["grupo_tecnico"],
+                ),
             )
 
         conn.commit()
         return {
-            "status": "ok",
+            "ok": True,
             "cotacao_id": cotacao_id,
             "valor_total": total_cotacao,
-            "itens_importados": len(itens_calculados),
+            "itens_importados": len(itens_resolvidos),
         }
     except HTTPException:
         conn.rollback()
         raise
     except Exception as exc:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao importar cotação: {exc}")
-    finally:
-        conn.close()
-
-
-@app.get("/api/cotacoes")
-def listar_cotacoes() -> List[Dict[str, Any]]:
-    conn = _get_db()
-    try:
-        rows = conn.execute("SELECT * FROM cotacoes ORDER BY id DESC").fetchall()
-        cotacoes = _rows_to_list(rows)
-        for c in cotacoes:
-            itens_rows = conn.execute(
-                "SELECT * FROM cotacao_itens WHERE cotacao_id = ? ORDER BY item_seq ASC, id ASC",
-                (c["id"],),
-            ).fetchall()
-            c["itens"] = _rows_to_list(itens_rows)
-        return cotacoes
-    finally:
-        conn.close()
-
-
-@app.get("/api/cotacoes/{cotacao_id}")
-def obter_cotacao(cotacao_id: int) -> Dict[str, Any]:
-    conn = _get_db()
-    try:
-        row = conn.execute("SELECT * FROM cotacoes WHERE id = ?", (cotacao_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Cotação não encontrada.")
-        cot = _row_to_dict(row)
-        itens = conn.execute(
-            "SELECT * FROM cotacao_itens WHERE cotacao_id = ? ORDER BY item_seq ASC, id ASC",
-            (cotacao_id,),
-        ).fetchall()
-        cot["itens"] = _rows_to_list(itens)
-        return cot
-    finally:
-        conn.close()
-
-
-@app.get("/api/cotacoes/{cotacao_id}/anexos")
-def listar_anexos_cotacao(cotacao_id: int) -> List[Dict[str, Any]]:
-    conn = _get_db()
-    try:
-        rows = conn.execute(
-            "SELECT id, cotacao_id, nome_arquivo, mime_type, tamanho_bytes, sha256, criado_em FROM anexos WHERE cotacao_id = ? ORDER BY id DESC",
-            (cotacao_id,),
-        ).fetchall()
-        return _rows_to_list(rows)
-    finally:
-        conn.close()
-
-
-@app.get("/api/anexos/{anexo_id}/download")
-def baixar_anexo(anexo_id: int) -> Dict[str, Any]:
-    conn = _get_db()
-    try:
-        row = conn.execute("SELECT * FROM anexos WHERE id = ?", (anexo_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Anexo não encontrado.")
-        return _row_to_dict(row)
+        raise HTTPException(status_code=500, detail=f"Erro ao importar cotação: {exc}") from exc
     finally:
         conn.close()
