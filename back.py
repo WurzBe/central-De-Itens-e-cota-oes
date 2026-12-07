@@ -3,7 +3,7 @@ import io
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.3.1")
+app = FastAPI(title="Central de Cotações API", version="2.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -51,6 +51,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 def _normalize_pg_url(url: str) -> str:
@@ -84,6 +92,14 @@ def _rows_to_dicts(cursor, rows: List[Any]) -> List[Dict[str, Any]]:
     return [dict(zip(cols, r)) for r in rows]
 
 
+def _row_id(row: Any) -> Any:
+    if row is None:
+        return None
+    if IS_POSTGRES:
+        return row[0]
+    return row["id"]
+
+
 def _init_db() -> None:
     conn = _get_conn()
     try:
@@ -110,6 +126,19 @@ def _init_db() -> None:
                     cnpj TEXT,
                     email TEXT,
                     telefone TEXT,
+                    criado_em TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS material_fornecedor_vinculos (
+                    id SERIAL PRIMARY KEY,
+                    material_id INTEGER NOT NULL,
+                    fornecedor_id INTEGER NOT NULL,
+                    tipo_relacao TEXT,
+                    fabricante_ofertado TEXT,
+                    data_interacao TEXT,
                     criado_em TEXT
                 )
                 """
@@ -174,6 +203,19 @@ def _init_db() -> None:
                     cnpj TEXT,
                     email TEXT,
                     telefone TEXT,
+                    criado_em TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS material_fornecedor_vinculos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    material_id INTEGER NOT NULL,
+                    fornecedor_id INTEGER NOT NULL,
+                    tipo_relacao TEXT,
+                    fabricante_ofertado TEXT,
+                    data_interacao TEXT,
                     criado_em TEXT
                 )
                 """
@@ -253,6 +295,14 @@ class FornecedorIn(BaseModel):
     cnpj: Optional[str] = None
     email: Optional[str] = None
     telefone: Optional[str] = None
+
+
+class VinculoIn(BaseModel):
+    material_id: int
+    fornecedor_id: int
+    tipo_relacao: Optional[str] = None
+    fabricante_ofertado: Optional[str] = None
+    data_interacao: Optional[str] = None
 
 
 class CabecalhoCotacao(BaseModel):
@@ -541,14 +591,17 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 unidade = "UN"
 
         qtd = nums[0] if nums[0] > 0 else 1.0
-        v_unit = nums[-2]
-        v_total = nums[-1]
-        if qtd > 0 and v_unit > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
-            if len(nums) >= 3 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
+        v_unit = max(0.0, nums[-2])
+        v_total = max(0.0, nums[-1])
+
+        if qtd > 0 and v_unit > 0 and v_total > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
+            if len(nums) >= 3 and nums[-3] > 0 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
                 qtd = nums[-3]
-                v_unit = nums[-2]
-            elif v_total == 0 and v_unit > 0:
-                v_total = round(qtd * v_unit, 4)
+                v_unit = max(0.0, nums[-2])
+        elif v_total == 0 and v_unit > 0:
+            v_total = round(qtd * v_unit, 4)
+        elif v_unit == 0 and v_total > 0 and qtd > 0:
+            v_unit = round(v_total / qtd, 4)
 
         desc_limpa = _NUM_RE.sub(" ", ln)
         desc_limpa = re.sub(r"\bR\$\s*", " ", desc_limpa, flags=re.IGNORECASE)
@@ -600,6 +653,12 @@ def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List
         grupo_item = item.get("grupo_tecnico") or classificar_grupo_tecnico(desc_low)
         item["grupo_tecnico"] = grupo_item
 
+        palavras_item = set(re.findall(r"[a-z0-9]{3,}", desc_low))
+        if not palavras_item:
+            item["material_id"] = None
+            item["bloqueio_tecnico"] = False
+            continue
+
         melhor_id = None
         melhor_score = 0.0
         grupo_incompativel = False
@@ -610,11 +669,8 @@ def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List
             alvo = f"{nome_m} {spec_m}".strip()
             grupo_m = m.get("grupo_tecnico") or classificar_grupo_tecnico(alvo)
 
-            palavras_item = [p for p in re.findall(r"[a-z0-9]{3,}", desc_low)]
-            if not palavras_item:
-                continue
-            matches = sum(1 for p in set(palavras_item) if p in alvo)
-            score = matches / max(1, len(set(palavras_item)))
+            matches = sum(1 for p in palavras_item if p in alvo)
+            score = matches / len(palavras_item)
 
             if grupo_item and grupo_m and grupo_item != grupo_m and score >= 0.35:
                 grupo_incompativel = True
@@ -628,7 +684,7 @@ def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List
         item["bloqueio_tecnico"] = grupo_incompativel and melhor_id is None
         item["alerta"] = bool(
             item.get("alerta")
-            or (item.get("valor_total", 0) <= 0 and item.get("valor_unitario", 0) <= 0)
+            or (float(item.get("valor_total") or 0.0) <= 0 and float(item.get("valor_unitario") or 0.0) <= 0)
             or item["bloqueio_tecnico"]
         )
 
@@ -645,9 +701,9 @@ def _verificar_duplicidade(
             _sql("SELECT id, numero, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"),
             (hash_arquivo,),
         )
-        row = cur.fetchone()
-        if row:
-            r = dict(row) if not IS_POSTGRES else dict(zip([d[0] for d in cur.description], row))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        if rows:
+            r = rows[0]
             return True, f"Ficheiro já importado na cotação #{r['id']} ({r.get('numero') or 'sem número'})."
 
     if numero and fornecedor:
@@ -663,9 +719,9 @@ def _verificar_duplicidade(
             ),
             (numero, fornecedor),
         )
-        row = cur.fetchone()
-        if row:
-            r = dict(row) if not IS_POSTGRES else dict(zip([d[0] for d in cur.description], row))
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        if rows:
+            r = rows[0]
             return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{r.get('numero')}' (ID #{r['id']})."
 
     return False, None
@@ -702,7 +758,7 @@ def criar_material(payload: MaterialIn):
     try:
         cur = conn.cursor()
         grupo = payload.grupo_tecnico or classificar_grupo_tecnico(f"{payload.nome} {payload.especificacao or ''}")
-        agora = datetime.utcnow().isoformat()
+        agora = _now_iso()
         if IS_POSTGRES:
             cur.execute(
                 _sql(
@@ -730,6 +786,49 @@ def criar_material(payload: MaterialIn):
         novo_id = cur.lastrowid
         conn.commit()
         cur.execute("SELECT * FROM materiais WHERE id = ?", (novo_id,))
+        return dict(cur.fetchone())
+    finally:
+        conn.close()
+
+
+@app.put("/api/materiais/{material_id}")
+def atualizar_material(material_id: int, payload: MaterialIn):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT id FROM materiais WHERE id = ?"), (material_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Material não encontrado.")
+
+        grupo = payload.grupo_tecnico or classificar_grupo_tecnico(f"{payload.nome} {payload.especificacao or ''}")
+        if IS_POSTGRES:
+            cur.execute(
+                _sql(
+                    """
+                    UPDATE materiais
+                    SET codigo = ?, nome = ?, unidade = ?, grupo_tecnico = ?, especificacao = ?
+                    WHERE id = ?
+                    RETURNING *
+                    """
+                ),
+                (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, material_id),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return _rows_to_dicts(cur, [row])[0]
+
+        cur.execute(
+            _sql(
+                """
+                UPDATE materiais
+                SET codigo = ?, nome = ?, unidade = ?, grupo_tecnico = ?, especificacao = ?
+                WHERE id = ?
+                """
+            ),
+            (payload.codigo, payload.nome, payload.unidade or "UN", grupo, payload.especificacao, material_id),
+        )
+        conn.commit()
+        cur.execute("SELECT * FROM materiais WHERE id = ?", (material_id,))
         return dict(cur.fetchone())
     finally:
         conn.close()
@@ -776,7 +875,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        agora = datetime.utcnow().isoformat()
+        agora = _now_iso()
         inseridos = 0
         atualizados = 0
 
@@ -829,7 +928,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                 )
                 row = cur.fetchone()
                 if row:
-                    existente = row[0] if IS_POSTGRES else row["id"]
+                    existente = _row_id(row)
 
             if not existente:
                 cur.execute(
@@ -838,7 +937,7 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
                 )
                 row = cur.fetchone()
                 if row:
-                    existente = row[0] if IS_POSTGRES else row["id"]
+                    existente = _row_id(row)
 
             if existente:
                 if atualizar_existentes:
@@ -887,6 +986,7 @@ def excluir_material(material_id: int):
     conn = _get_conn()
     try:
         cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM material_fornecedor_vinculos WHERE material_id = ?"), (material_id,))
         cur.execute(_sql("DELETE FROM materiais WHERE id = ?"), (material_id,))
         conn.commit()
         return {"ok": True, "id": material_id}
@@ -924,7 +1024,7 @@ def criar_fornecedor(payload: FornecedorIn):
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        agora = datetime.utcnow().isoformat()
+        agora = _now_iso()
         if IS_POSTGRES:
             cur.execute(
                 _sql(
@@ -957,14 +1057,174 @@ def criar_fornecedor(payload: FornecedorIn):
         conn.close()
 
 
+@app.put("/api/fornecedores/{fornecedor_id}")
+def atualizar_fornecedor(fornecedor_id: int, payload: FornecedorIn):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT id FROM fornecedores WHERE id = ?"), (fornecedor_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="Fornecedor não encontrado.")
+
+        if IS_POSTGRES:
+            cur.execute(
+                _sql(
+                    """
+                    UPDATE fornecedores
+                    SET nome = ?, cnpj = ?, email = ?, telefone = ?
+                    WHERE id = ?
+                    RETURNING *
+                    """
+                ),
+                (payload.nome, payload.cnpj, payload.email, payload.telefone, fornecedor_id),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return _rows_to_dicts(cur, [row])[0]
+
+        cur.execute(
+            _sql(
+                """
+                UPDATE fornecedores
+                SET nome = ?, cnpj = ?, email = ?, telefone = ?
+                WHERE id = ?
+                """
+            ),
+            (payload.nome, payload.cnpj, payload.email, payload.telefone, fornecedor_id),
+        )
+        conn.commit()
+        cur.execute("SELECT * FROM fornecedores WHERE id = ?", (fornecedor_id,))
+        return dict(cur.fetchone())
+    finally:
+        conn.close()
+
+
 @app.delete("/api/fornecedores/{fornecedor_id}")
 def excluir_fornecedor(fornecedor_id: int):
     conn = _get_conn()
     try:
         cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM material_fornecedor_vinculos WHERE fornecedor_id = ?"), (fornecedor_id,))
         cur.execute(_sql("DELETE FROM fornecedores WHERE id = ?"), (fornecedor_id,))
         conn.commit()
         return {"ok": True, "id": fornecedor_id}
+    finally:
+        conn.close()
+
+
+@app.get("/api/vinculos")
+def listar_vinculos():
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT
+                v.id,
+                v.material_id,
+                v.fornecedor_id,
+                v.tipo_relacao,
+                v.fabricante_ofertado,
+                v.data_interacao,
+                v.criado_em,
+                m.codigo AS material_codigo,
+                m.nome AS material_nome,
+                f.nome AS fornecedor_nome
+            FROM material_fornecedor_vinculos v
+            LEFT JOIN materiais m ON m.id = v.material_id
+            LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
+            ORDER BY v.id DESC
+            """
+        )
+        return _rows_to_dicts(cur, cur.fetchall())
+    finally:
+        conn.close()
+
+
+@app.post("/api/vinculos")
+def criar_vinculo(payload: VinculoIn):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        agora = _now_iso()
+        data_int = (payload.data_interacao or "").strip() or _today_str()
+        if IS_POSTGRES:
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO material_fornecedor_vinculos
+                        (material_id, fornecedor_id, tipo_relacao, fabricante_ofertado, data_interacao, criado_em)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """
+                ),
+                (
+                    payload.material_id,
+                    payload.fornecedor_id,
+                    payload.tipo_relacao,
+                    payload.fabricante_ofertado,
+                    data_int,
+                    agora,
+                ),
+            )
+            novo_id = cur.fetchone()[0]
+        else:
+            cur.execute(
+                _sql(
+                    """
+                    INSERT INTO material_fornecedor_vinculos
+                        (material_id, fornecedor_id, tipo_relacao, fabricante_ofertado, data_interacao, criado_em)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                (
+                    payload.material_id,
+                    payload.fornecedor_id,
+                    payload.tipo_relacao,
+                    payload.fabricante_ofertado,
+                    data_int,
+                    agora,
+                ),
+            )
+            novo_id = cur.lastrowid
+
+        conn.commit()
+        cur.execute(
+            _sql(
+                """
+                SELECT
+                    v.id,
+                    v.material_id,
+                    v.fornecedor_id,
+                    v.tipo_relacao,
+                    v.fabricante_ofertado,
+                    v.data_interacao,
+                    v.criado_em,
+                    m.codigo AS material_codigo,
+                    m.nome AS material_nome,
+                    f.nome AS fornecedor_nome
+                FROM material_fornecedor_vinculos v
+                LEFT JOIN materiais m ON m.id = v.material_id
+                LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
+                WHERE v.id = ?
+                """
+            ),
+            (novo_id,),
+        )
+        rows = _rows_to_dicts(cur, cur.fetchall())
+        return rows[0] if rows else {"ok": True, "id": novo_id}
+    finally:
+        conn.close()
+
+
+@app.delete("/api/vinculos/{vinculo_id}")
+def excluir_vinculo(vinculo_id: int):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM material_fornecedor_vinculos WHERE id = ?"), (vinculo_id,))
+        conn.commit()
+        return {"ok": True, "id": vinculo_id}
     finally:
         conn.close()
 
@@ -980,6 +1240,29 @@ def listar_cotacoes():
         conn.close()
 
 
+@app.get("/api/cotacoes/{cotacao_id}")
+def obter_cotacao_detalhe(cotacao_id: int):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM cotacoes WHERE id = ?"), (cotacao_id,))
+        cot_rows = _rows_to_dicts(cur, cur.fetchall())
+        if not cot_rows:
+            raise HTTPException(status_code=404, detail="Cotação não encontrada.")
+
+        cur.execute(
+            _sql("SELECT * FROM cotacao_itens WHERE cotacao_id = ? ORDER BY id ASC"),
+            (cotacao_id,),
+        )
+        itens_rows = _rows_to_dicts(cur, cur.fetchall())
+        return {
+            "cotacao": cot_rows[0],
+            "itens": itens_rows,
+        }
+    finally:
+        conn.close()
+
+
 @app.delete("/api/cotacoes/{cotacao_id}")
 def excluir_cotacao(cotacao_id: int):
     conn = _get_conn()
@@ -989,6 +1272,68 @@ def excluir_cotacao(cotacao_id: int):
         cur.execute(_sql("DELETE FROM cotacoes WHERE id = ?"), (cotacao_id,))
         conn.commit()
         return {"ok": True, "id": cotacao_id}
+    finally:
+        conn.close()
+
+
+@app.get("/api/comparativo")
+def comparar_cotacoes(material_id: Optional[int] = None, q: Optional[str] = None):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        if material_id is not None:
+            cur.execute(
+                _sql(
+                    """
+                    SELECT
+                        ci.*,
+                        c.numero AS cotacao_numero,
+                        c.fornecedor_nome,
+                        c.data_emissao,
+                        c.status AS cotacao_status
+                    FROM cotacao_itens ci
+                    JOIN cotacoes c ON c.id = ci.cotacao_id
+                    WHERE ci.material_id = ?
+                    ORDER BY ci.valor_unitario ASC, c.id DESC
+                    """
+                ),
+                (material_id,),
+            )
+        elif q and q.strip():
+            like = f"%{q.strip()}%"
+            op = "ILIKE" if IS_POSTGRES else "LIKE"
+            cur.execute(
+                _sql(
+                    f"""
+                    SELECT
+                        ci.*,
+                        c.numero AS cotacao_numero,
+                        c.fornecedor_nome,
+                        c.data_emissao,
+                        c.status AS cotacao_status
+                    FROM cotacao_itens ci
+                    JOIN cotacoes c ON c.id = ci.cotacao_id
+                    WHERE ci.descricao {op} ? OR ci.fabricante {op} ? OR c.fornecedor_nome {op} ?
+                    ORDER BY ci.valor_unitario ASC, c.id DESC
+                    """
+                ),
+                (like, like, like),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT
+                    ci.*,
+                    c.numero AS cotacao_numero,
+                    c.fornecedor_nome,
+                    c.data_emissao,
+                    c.status AS cotacao_status
+                FROM cotacao_itens ci
+                JOIN cotacoes c ON c.id = ci.cotacao_id
+                ORDER BY ci.descricao ASC, ci.valor_unitario ASC
+                """
+            )
+        return _rows_to_dicts(cur, cur.fetchall())
     finally:
         conn.close()
 
@@ -1057,9 +1402,9 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
             )
             f_row = cur.fetchone()
             if f_row:
-                fornecedor_id = f_row[0] if IS_POSTGRES else f_row["id"]
+                fornecedor_id = _row_id(f_row)
 
-        agora = datetime.utcnow().isoformat()
+        agora = _now_iso()
         total_cotacao = 0.0
         itens_resolvidos: List[Dict[str, Any]] = []
 
@@ -1078,16 +1423,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     detail=f"Item '{item.descricao}' sem valor unitário ou total.",
                 )
 
-            if item.bloqueio_tecnico and not item.aprovado_revisado:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Item '{item.descricao}' possui bloqueio técnico e não foi marcado como aprovado/revisado.",
-                )
-
-            mat_id = item.material_id
-            grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
-
-            if item.criar_novo_material and not mat_id:
+            if item.criar_novo_material and not item.material_id:
                 spec_partes = [
                     f"Fab: {item.fabricante}" if item.fabricante else "",
                     f"Mod: {item.modelo}" if item.modelo else "",
@@ -1096,6 +1432,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     f"PN {item.pn}" if item.pn else "",
                 ]
                 spec_str = " | ".join([p for p in spec_partes if p]) or None
+                grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
 
                 if IS_POSTGRES:
                     cur.execute(
@@ -1120,6 +1457,9 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                         (item.tag, item.descricao, item.unidade or "UN", grupo, spec_str, agora),
                     )
                     mat_id = cur.lastrowid
+            else:
+                mat_id = item.material_id
+                grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
 
             total_cotacao += v_total
             itens_resolvidos.append(
@@ -1158,7 +1498,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     numero or None,
                     fornecedor_id,
                     fornecedor_nome,
-                    cab.data_emissao or datetime.utcnow().strftime("%Y-%m-%d"),
+                    cab.data_emissao or _today_str(),
                     "Importada",
                     cab.observacoes or "",
                     total_cotacao,
@@ -1183,7 +1523,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     numero or None,
                     fornecedor_id,
                     fornecedor_nome,
-                    cab.data_emissao or datetime.utcnow().strftime("%Y-%m-%d"),
+                    cab.data_emissao or _today_str(),
                     "Importada",
                     cab.observacoes or "",
                     total_cotacao,
