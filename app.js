@@ -293,8 +293,9 @@ function resumoPrecoMaterial(matId) {
   const itens = state.comparativoItens.filter(
     (it) => it.material_id !== null && it.material_id !== undefined && String(it.material_id) === String(matId)
   );
+  const vincs = state.vinculos.filter((v) => String(v.material_id) === String(matId)).length;
   if (!itens.length) {
-    return { menorPreco: null, melhorFornecedor: "—", qtdCots: 0 };
+    return { menorPreco: null, melhorFornecedor: "—", qtdCots: 0, qtdVincs: vincs };
   }
   let melhor = itens[0];
   for (const it of itens) {
@@ -308,7 +309,8 @@ function resumoPrecoMaterial(matId) {
   return {
     menorPreco: precoNum > 0 ? precoNum : null,
     melhorFornecedor: melhor.fornecedor_nome || "—",
-    qtdCots: itens.length
+    qtdCots: itens.length,
+    qtdVincs: vincs
   };
 }
 
@@ -337,7 +339,7 @@ function getMateriaisFiltrados() {
   });
 
   lista.sort((a, b) => {
-    if (ordem === "descricao_asc") return (a.nome || a.descricao || "").localeCompare(b.nome || b.descricao || "");
+    if (ordem === "descricao_asc") return (a.nome || a.descricao || "").localeCompare(b.nome || a.descricao || "");
     if (ordem === "descricao_desc") return (b.nome || b.descricao || "").localeCompare(a.nome || a.descricao || "");
     if (ordem === "categoria") return (a.categoria || a.grupo_tecnico || "").localeCompare(b.categoria || b.grupo_tecnico || "");
     if (ordem === "dn") return (Number(a.dn) || 0) - (Number(b.dn) || 0);
@@ -484,19 +486,22 @@ function renderCatalogo() {
           .map((m) => {
             const p = resumoPrecoMaterial(m.id);
             const aplicacoes = detectarAplicacaoMaterial(m);
-            const metaPartes = [
+            const detalhes = [
               ...aplicacoes,
               m.categoria || m.grupo_tecnico || "Geral",
-              m.status || "Em revisão"
+              m.dn ? `DN ${m.dn}` : "",
+              m.pn ? `PN ${m.pn}` : "",
+              `Un: ${m.unidade || "UN"}`,
+              `${p.qtdCots} cot. · ${p.qtdVincs} vínc.`
             ].filter(Boolean);
             const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
             return `
               <div class="mat-card ${selected}" data-mat-id="${escapeHtml(m.id)}">
                 <div class="mat-card-top">
                   <span><span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span> · ${escapeHtml(m.nome || m.descricao || "Sem descrição")}</span>
-                  <span class="price-tag">${p.menorPreco !== null ? formatCurrency(p.menorPreco) : m.unidade || "UN"}</span>
+                  <span class="price-tag">${p.menorPreco !== null ? formatCurrency(p.menorPreco) : m.status || "Em revisão"}</span>
                 </div>
-                <div class="mat-card-meta">${escapeHtml(metaPartes.join(" · "))}</div>
+                <div class="mat-card-meta">${escapeHtml(detalhes.join(" · "))}</div>
               </div>
             `;
           })
@@ -569,7 +574,16 @@ function renderGestaoMateriais() {
 
   listaEl.innerHTML = filtrados
     .map((m) => {
+      const p = resumoPrecoMaterial(m.id);
       const aplicacoes = detectarAplicacaoMaterial(m);
+      const meta = [
+        ...aplicacoes,
+        m.categoria || m.grupo_tecnico || "",
+        m.dn ? `DN ${m.dn}` : "",
+        m.pn ? `PN ${m.pn}` : "",
+        `Un: ${m.unidade || "UN"}`,
+        `${p.qtdCots} cot. · ${p.qtdVincs} vínc.`
+      ].filter(Boolean);
       const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
       return `
         <div class="mat-card ${selected}" data-edit-mat-id="${escapeHtml(m.id)}">
@@ -577,7 +591,7 @@ function renderGestaoMateriais() {
             <span><span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span> · ${escapeHtml(m.nome || m.descricao || "")}</span>
             <span class="price-tag">${escapeHtml(m.status || "Em revisão")}</span>
           </div>
-          <div class="mat-card-meta">${escapeHtml([...aplicacoes, m.especificacao || m.unidade || "UN"].filter(Boolean).join(" · "))}</div>
+          <div class="mat-card-meta">${escapeHtml(meta.join(" · "))}</div>
         </div>
       `;
     })
@@ -790,6 +804,88 @@ function renderHistoricoCotacoes() {
     .join("");
 }
 
+function garantirPainelBackup() {
+  const painelPlaceholder = $("#view-placeholder .placeholder-card");
+  if (!painelPlaceholder) return;
+  if ($("#painel-backup-funcional")) return;
+
+  painelPlaceholder.innerHTML = `
+    <div id="painel-backup-funcional">
+      <h3 style="margin-bottom:0.4rem;">📎 Anexos & Backup da Base</h3>
+      <p class="muted-text" style="margin-bottom:1rem;">
+        Exporte um backup completo em JSON (materiais, fornecedores, vínculos, cotações e itens) ou restaure um arquivo de backup.
+      </p>
+      <div style="display:flex; gap:0.75rem; flex-wrap:wrap; margin-bottom:1rem;">
+        <button type="button" id="btn-exportar-backup" class="btn-primary">⬇️ Baixar Backup JSON</button>
+        <label class="btn-secondary" style="cursor:pointer; display:inline-flex; align-items:center; gap:0.4rem;">
+          ⬆️ Restaurar Backup JSON
+          <input type="file" id="input-restaurar-backup" accept=".json,application/json" style="display:none;" />
+        </label>
+        <label style="display:inline-flex; align-items:center; gap:0.4rem; font-size:0.9rem;">
+          <input type="checkbox" id="chk-substituir-backup" />
+          Substituir registros atuais antes de restaurar
+        </label>
+      </div>
+      <div id="backup-feedback" class="import-feedback hidden"></div>
+    </div>
+  `;
+
+  $("#btn-exportar-backup")?.addEventListener("click", async () => {
+    try {
+      setFeedback("#backup-feedback", "Gerando arquivo de backup...", "info", true);
+      const data = await apiRequest("/backup/exportar");
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `backup_central_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setFeedback("#backup-feedback", "Backup exportado com sucesso.", "success");
+      showToast("Backup exportado com sucesso!", "success");
+    } catch (err) {
+      setFeedback("#backup-feedback", `Erro ao exportar backup: ${escapeHtml(err.message)}`, "error");
+      showToast(`Erro ao exportar backup: ${err.message}`, "error");
+    }
+  });
+
+  $("#input-restaurar-backup")?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      setFeedback("#backup-feedback", `Restaurando "${escapeHtml(file.name)}"...`, "info", true);
+      const txt = await file.text();
+      const parsed = JSON.parse(txt);
+      const substituir = Boolean($("#chk-substituir-backup")?.checked);
+      const res = await apiRequest("/backup/restaurar", {
+        method: "POST",
+        body: JSON.stringify({
+          materiais: parsed.materiais || [],
+          fornecedores: parsed.fornecedores || [],
+          vinculos: parsed.vinculos || [],
+          cotacoes: parsed.cotacoes || [],
+          cotacao_itens: parsed.cotacao_itens || [],
+          substituir_existentes: substituir
+        })
+      });
+      await carregarTudo();
+      setFeedback(
+        "#backup-feedback",
+        `Backup restaurado: <strong>${res.materiais ?? 0}</strong> materiais, <strong>${res.fornecedores ?? 0}</strong> fornecedores, <strong>${res.cotacoes ?? 0}</strong> cotações.`,
+        "success"
+      );
+      showToast("Backup restaurado com sucesso!", "success");
+    } catch (err) {
+      setFeedback("#backup-feedback", `Erro ao restaurar backup: ${escapeHtml(err.message)}`, "error");
+      showToast(`Erro ao restaurar backup: ${err.message}`, "error");
+    } finally {
+      e.target.value = "";
+    }
+  });
+}
+
 async function lerArquivoCotacaoTabela(file, nomeAba) {
   const lower = file.name.toLowerCase();
   if (lower.endsWith(".csv") || lower.endsWith(".txt")) {
@@ -939,6 +1035,7 @@ function bindNavegacao() {
 
       if (!$(`#view-${viewName}`) && $("#placeholder-titulo")) {
         $("#placeholder-titulo").textContent = navBtn.textContent.trim();
+        garantirPainelBackup();
       }
       return;
     }
@@ -1603,5 +1700,6 @@ document.addEventListener("DOMContentLoaded", () => {
   popularSelectsEstaticos();
   bindNavegacao();
   bindAcoes();
+  garantirPainelBackup();
   carregarTudo();
 });
