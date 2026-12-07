@@ -1,8 +1,14 @@
-const API_BASE = window.location.port === "8000"
-  ? "/api"
-  : (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
-      ? "http://127.0.0.1:8000/api"
-      : "/api");
+const API_BASE = (() => {
+  if (window.location.port === "8000") {
+    return "/api";
+  }
+  const host = window.location.hostname;
+  if (host === "localhost" || host === "127.0.0.1") {
+    return "http://127.0.0.1:8000/api";
+  }
+  return "/api";
+})();
+
 const state = {
   materiais: [],
   fornecedores: [],
@@ -102,7 +108,7 @@ async function apiRequest(path, options = {}) {
 
 async function carregarTudo() {
   try {
-    setStatus("Carregando dados da Central de Cotações...", "info");
+    setStatus("A carregar dados da Central de Cotações...", "info");
     const [mats, forns, cots] = await Promise.all([
       apiRequest("/materiais"),
       apiRequest("/fornecedores"),
@@ -203,7 +209,7 @@ function renderCotacoes() {
     : state.cotacoes;
 
   if (!filtradas.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">Nenhuma cotação cadastrada.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">Nenhuma cotação registada.</td></tr>`;
     return;
   }
 
@@ -313,7 +319,7 @@ function atualizarResumoPreviewDom() {
     btnConfirmar.title = dupBloqueado
       ? "Cotação possivelmente duplicada. Marque 'Permitir duplicado' para prosseguir."
       : possuiBloqueio
-        ? "Existem itens sem valor ou com bloqueio técnico não revisado."
+        ? "Existem itens sem valor ou com bloqueio técnico não revisto."
         : "";
   }
 }
@@ -347,7 +353,7 @@ function sincronizarLinhaPreviewDom(index) {
         badge.textContent = "Sem Valor";
         badge.className = "badge-status-item badge-alerta";
       } else if (st.alerta) {
-        badge.textContent = "Revisar";
+        badge.textContent = "Rever";
         badge.className = "badge-status-item badge-alerta";
       } else {
         badge.textContent = "OK";
@@ -414,7 +420,7 @@ function renderPdfPreview() {
       if (infoDup) {
         infoDup.textContent =
           preview.duplicada_mensagem ||
-          "Foi encontrada uma cotação semelhante já cadastrada no sistema.";
+          "Foi encontrada uma cotação semelhante já registada no sistema.";
       }
     } else {
       dupBox.classList.add("hidden");
@@ -467,10 +473,10 @@ function renderPdfPreview() {
         </label>
         <label class="lbl-aprovado-revisado">
           <input type="checkbox" class="chk-aprovado-revisado" ${item.aprovado_revisado ? "checked" : ""} />
-          Aprovado/Revisado
+          Aprovado/Revisto
         </label>
         <span class="badge-status-item ${st.bloqueadoTecnico && !st.aprovado ? "badge-erro" : st.alerta ? "badge-alerta" : "badge-ok"}">
-          ${st.bloqueadoTecnico && !st.aprovado ? "Bloqueio Técnico" : st.alerta ? "Revisar" : "OK"}
+          ${st.bloqueadoTecnico && !st.aprovado ? "Bloqueio Técnico" : st.alerta ? "Rever" : "OK"}
         </span>
       </td>
     `;
@@ -562,12 +568,12 @@ function bindPreviewEvents() {
 
 async function enviarPdfPreview(file) {
   if (!file) {
-    setStatus("Selecione um arquivo PDF antes de enviar.", "warning");
+    setStatus("Selecione um ficheiro PDF antes de enviar.", "warning");
     return;
   }
 
   try {
-    setStatus("Processando PDF e extraindo itens...", "info");
+    setStatus("A processar PDF e a extrair itens...", "info");
     const formData = new FormData();
     formData.append("file", file);
 
@@ -582,7 +588,7 @@ async function enviarPdfPreview(file) {
     };
     recalcularTotaisPreview(null);
     renderPdfPreview();
-    setStatus("Pré-visualização gerada. Revise os itens antes de confirmar.", "success");
+    setStatus("Pré-visualização gerada. Reveja os itens antes de confirmar.", "success");
   } catch (err) {
     setStatus(`Erro ao ler PDF: ${err.message}`, "error");
   }
@@ -604,7 +610,7 @@ async function confirmarImportacaoPdf() {
   for (const item of preview.itens || []) {
     const st = avaliarEstadoItemPreview(item);
     if (st.bloqueiaConfirmacao) {
-      setStatus("Corrija itens sem valor ou marque 'Aprovado/Revisado' nos bloqueios técnicos.", "warning");
+      setStatus("Corrija itens sem valor ou marque 'Aprovado/Revisto' nos bloqueios técnicos.", "warning");
       return;
     }
   }
@@ -623,7 +629,7 @@ async function confirmarImportacaoPdf() {
   };
 
   try {
-    setStatus("Importando cotação...", "info");
+    setStatus("A importar cotação...", "info");
     await apiRequest("/cotacoes/importar-json", {
       method: "POST",
       body: JSON.stringify(payload)
@@ -655,6 +661,78 @@ function debounce(fn, delay = 150) {
   };
 }
 
+function bindNavegacaoAbas() {
+  const gatilhos = Array.from(
+    document.querySelectorAll(
+      "nav a, nav button, aside a, aside button, [data-tab], [data-section], [data-target], .tab-btn, .nav-item, .menu-item"
+    )
+  );
+
+  const paineis = Array.from(
+    document.querySelectorAll("[data-tab-content], [data-panel], .tab-panel, .tab-content, .page-section, section[id]")
+  );
+
+  function ativarAlvo(alvoId, gatilhoClicado) {
+    if (!alvoId && !gatilhoClicado) return;
+
+    if (gatilhoClicado) {
+      const grupo = gatilhoClicado.closest("nav, aside, .tabs, .tab-list, .nav-tabs, .sub-tabs") || document;
+      grupo.querySelectorAll("a, button, [data-tab], [data-section], [data-target]").forEach((el) => {
+        el.classList.remove("active", "is-active", "selected", "current");
+      });
+      gatilhoClicado.classList.add("active", "is-active");
+    }
+
+    if (alvoId) {
+      const limpo = alvoId.replace(/^#/, "");
+      const alvoEl =
+        document.getElementById(limpo) ||
+        document.querySelector(`[data-panel="${limpo}"], [data-tab-content="${limpo}"]`);
+
+      if (alvoEl) {
+        const contentores = paineis.length ? paineis : Array.from(alvoEl.parentElement?.children || []);
+        contentores.forEach((p) => {
+          if (p === alvoEl || p.contains(alvoEl)) {
+            p.classList.remove("hidden", "d-none");
+            p.style.display = "";
+          } else if (p.matches("[data-tab-content], [data-panel], .tab-panel, .tab-content, .page-section")) {
+            p.classList.add("hidden");
+            p.style.display = "none";
+          }
+        });
+      }
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest(
+      "nav a, nav button, aside a, aside button, [data-tab], [data-section], [data-target], .tab-btn, .nav-item, .menu-item"
+    );
+    if (!el) return;
+
+    const href = el.getAttribute("href") || "";
+    if (href.startsWith("#") && href.length > 1) {
+      e.preventDefault();
+      ativarAlvo(href.slice(1), el);
+      return;
+    }
+
+    const alvo = el.dataset.tab || el.dataset.section || el.dataset.target || el.getAttribute("aria-controls");
+    if (alvo) {
+      if (el.tagName === "A") e.preventDefault();
+      ativarAlvo(alvo, el);
+    }
+  });
+
+  if (gatilhos.length && paineis.length) {
+    const primeiroAtivo = gatilhos.find((g) => g.classList.contains("active") || g.classList.contains("is-active"));
+    if (primeiroAtivo) {
+      const alvoInicial = primeiroAtivo.dataset.tab || primeiroAtivo.dataset.section || primeiroAtivo.dataset.target;
+      if (alvoInicial) ativarAlvo(alvoInicial, primeiroAtivo);
+    }
+  }
+}
+
 function bindCadastros() {
   const formMat = $("#form-material");
   if (formMat) {
@@ -666,9 +744,9 @@ function bindCadastros() {
         await apiRequest("/materiais", { method: "POST", body: JSON.stringify(body) });
         formMat.reset();
         await carregarTudo();
-        setStatus("Material cadastrado.", "success");
+        setStatus("Material registado.", "success");
       } catch (err) {
-        setStatus(`Erro ao cadastrar material: ${err.message}`, "error");
+        setStatus(`Erro ao registar material: ${err.message}`, "error");
       }
     });
   }
@@ -683,9 +761,9 @@ function bindCadastros() {
         await apiRequest("/fornecedores", { method: "POST", body: JSON.stringify(body) });
         formForn.reset();
         await carregarTudo();
-        setStatus("Fornecedor cadastrado.", "success");
+        setStatus("Fornecedor registado.", "success");
       } catch (err) {
-        setStatus(`Erro ao cadastrar fornecedor: ${err.message}`, "error");
+        setStatus(`Erro ao registar fornecedor: ${err.message}`, "error");
       }
     });
   }
@@ -742,6 +820,7 @@ function bindCadastros() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  bindNavegacaoAbas();
   bindPreviewEvents();
   bindCadastros();
   carregarTudo();
