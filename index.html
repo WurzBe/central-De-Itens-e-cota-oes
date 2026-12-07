@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Central de Suprimentos — Materiais, Fornecedores & Cotações</title>
   <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
 </head>
 <body>
   <div class="app-layout">
@@ -28,7 +29,7 @@
           <div class="mini-kpi"><span>Materiais</span><strong id="kpi-mat">—</strong></div>
           <div class="mini-kpi"><span>Fornecedores</span><strong id="kpi-forn">—</strong></div>
           <div class="mini-kpi"><span>Cotações</span><strong id="kpi-cot">—</strong></div>
-          <div class="mini-kpi"><span>Anexos</span><strong id="kpi-ax">—</strong></div>
+          <div class="mini-kpi"><span>Vínculos</span><strong id="kpi-ax">—</strong></div>
         </div>
       </div>
     </aside>
@@ -289,13 +290,13 @@
         <header class="page-header">
           <div>
             <h2>Cotações & Preços</h2>
-            <p>Lance propostas manualmente, importe planilhas comparativas e inspecione o histórico de processos.</p>
+            <p>Lance propostas manualmente, importe planilhas ou PDFs e inspecione o histórico de processos.</p>
           </div>
         </header>
 
         <div class="tabs cot-subtabs">
           <button class="tab-btn active" data-cotmode="manual">✍️ Lançamento Manual</button>
-          <button class="tab-btn" data-cotmode="import">📥 Importar Planilha de Cotação</button>
+          <button class="tab-btn" data-cotmode="import">📥 Importar Planilha / PDF</button>
           <button class="tab-btn" data-cotmode="historico">📋 Histórico & Processos</button>
         </div>
 
@@ -307,7 +308,7 @@
             <label>Data da cotação * <input type="date" id="cot-man-data" required /></label>
             <label>Fornecedor cadastrado <select id="cot-man-forn-select"></select></label>
             <label>Ou digitar novo fornecedor <input type="text" id="cot-man-forn-novo" placeholder="Nome do fornecedor..." /></label>
-            <label class="span-2">Observações gerais <input type="text" id="cot-man-obs" placeholder="Condições de pagamento, frete, validade..." /></label>
+            <label class="span-2">Observações gerais (frete, pagamento, validade) <input type="text" id="cot-man-obs" placeholder="Ex: CIF, 28 dias, validade 15 dias..." /></label>
           </form>
 
           <div class="cot-item-adder">
@@ -315,7 +316,7 @@
             <div class="item-adder-grid">
               <label class="span-2">Material * <select id="cot-item-mat"></select></label>
               <label>Quantidade <input type="number" id="cot-item-qtd" step="0.01" min="0.01" value="1" /></label>
-              <label>Unidade <input type="text" id="cot-item-unid" value="un" /></label>
+              <label>Unidade <input type="text" id="cot-item-unid" value="UN" /></label>
               <label>Preço unitário (R$) * <input type="number" id="cot-item-preco" step="0.01" min="0.01" placeholder="0.00" /></label>
               <label>Prazo entrega <input type="text" id="cot-item-prazo" placeholder="Ex: 15 dias" /></label>
               <label class="span-2">Obs. do item <input type="text" id="cot-item-obs" /></label>
@@ -331,7 +332,7 @@
                   <th>Qtd</th>
                   <th>Unid.</th>
                   <th>Preço Unit.</th>
-                  <th>Subtotal</th>
+                  <th>Preço Total</th>
                   <th>Prazo</th>
                   <th>Ação</th>
                 </tr>
@@ -352,29 +353,55 @@
         <!-- Importar Planilha ou PDF de Cotação -->
         <div id="cot-mode-import" class="card hidden">
           <h3>📥 Importar Cotação (PDF, XLSX ou CSV)</h3>
-          <p class="muted-text">PDF passa por pré-leitura por página, OCR quando necessário e conferência antes de gravar. Planilhas mantêm o fluxo atual.</p>
+          <p class="muted-text">PDF passa por pré-leitura, conferência de frete, data, unidades, unitário e total antes de gravar.</p>
           <form id="form-import-cotacao" class="form-grid">
             <label>Arquivo (PDF / XLSX / CSV) * <input type="file" id="arq-cotacao" accept=".pdf,.xlsx,.xlsb,.xls,.csv,.txt,.json" /></label>
             <label>Nome da aba (se .xlsx) <input type="text" id="nome-aba-cotacao" placeholder="Deixe vazio para a 1ª aba" /></label>
             <label>Processo / Referência <input type="text" id="proc-import-cotacao" placeholder="Ex: Cotação Válvulas 2026" /></label>
             <label>Data da cotação <input type="date" id="data-import-cotacao" /></label>
-            <label class="span-2">Fornecedor padrão (se não houver coluna de fornecedor) <input type="text" id="forn-padrao-cotacao" placeholder="Ex: Fornecedor ABC" /></label>
+            <label>Fornecedor padrão <input type="text" id="forn-padrao-cotacao" placeholder="Ex: Fornecedor ABC" /></label>
+            <label>Frete (se não constar no PDF) <input type="text" id="frete-import-cotacao" placeholder="Ex: CIF, FOB, R$ 150,00 ou Incluso" /></label>
             <label class="checkbox-row span-2">
               <input type="checkbox" id="criar-mat-faltantes" checked /> Criar no catálogo somente os materiais dos itens aprovados nesta conferência
             </label>
             <button type="submit" id="btn-submit-import-cotacao" class="btn-primary span-2">
-              🚀 Importar Planilha de Cotação
+              🚀 Ler / Importar Cotação
             </button>
           </form>
           <div id="import-cot-feedback" class="import-feedback hidden"></div>
+
           <section id="pdf-preview-panel" class="pdf-preview-panel hidden" aria-live="polite">
             <div class="pdf-preview-heading">
-              <div><h4>Conferência da leitura do PDF</h4><p class="muted-text" id="pdf-preview-summary"></p></div>
+              <div>
+                <h4>Conferência da leitura do PDF</h4>
+                <p class="muted-text" id="pdf-preview-summary"></p>
+              </div>
               <span class="pdf-preview-tag">Não salvo ainda</span>
             </div>
             <div class="pdf-preview-meta" id="pdf-preview-meta"></div>
-            <div class="table-wrap"><table class="pdf-preview-table"><thead><tr><th>Item / Código</th><th>Descrição</th><th>Qtd.</th><th>Un.</th><th>Preço unitário</th><th>Prazo</th><th>TAG</th><th>Especificações técnicas</th><th>Página</th><th>Leitura</th><th>Incluir</th></tr></thead><tbody id="pdf-preview-rows"></tbody></table></div>
-            <div class="pdf-preview-actions"><button type="button" id="btn-cancelar-preview" class="btn-secondary">Cancelar</button><button type="button" id="btn-confirmar-preview" class="btn-primary">Conferi — importar itens selecionados</button></div>
+            <div class="table-wrap">
+              <table class="pdf-preview-table">
+                <thead>
+                  <tr>
+                    <th>Item / Código</th>
+                    <th>Descrição</th>
+                    <th>Qtd.</th>
+                    <th>Un.</th>
+                    <th>Preço unitário</th>
+                    <th>Preço total</th>
+                    <th>Prazo</th>
+                    <th>Fabricante</th>
+                    <th>Leitura</th>
+                    <th>Incluir</th>
+                  </tr>
+                </thead>
+                <tbody id="pdf-preview-rows"></tbody>
+              </table>
+            </div>
+            <div class="pdf-preview-actions">
+              <button type="button" id="btn-cancelar-preview" class="btn-secondary">Cancelar</button>
+              <button type="button" id="btn-confirmar-preview" class="btn-primary">Conferi — importar itens selecionados</button>
+            </div>
             <div id="pdf-preview-warnings" class="muted-text"></div>
           </section>
         </div>
@@ -382,7 +409,7 @@
         <!-- Histórico & Processos -->
         <div id="cot-mode-historico" class="hidden">
           <div class="filter-bar compact-2">
-            <input type="text" id="busca-cotacoes" placeholder="🔍 Filtrar processos por código, data ou observação..." />
+            <input type="text" id="busca-cotacoes" placeholder="🔍 Filtrar processos por código, fornecedor, data, frete ou observação..." />
             <button type="button" id="btn-atualizar-cotacoes" class="btn-secondary">🔄 Atualizar Lista</button>
           </div>
 
@@ -395,7 +422,7 @@
         </div>
       </section>
 
-      <!-- Placeholder para Anexos -->
+      <!-- Placeholder para Anexos & Backup -->
       <section id="view-placeholder" class="view">
         <div class="card">
           <h3 id="placeholder-titulo">Módulo em migração</h3>

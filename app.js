@@ -738,7 +738,7 @@ function renderDetalheCotacao(detalhe) {
       <strong>${formatCurrency(cot.valor_total || 0)}</strong>
     </div>
     <p class="muted-text" style="margin:0.4rem 0 0.8rem;">
-      Data: ${escapeHtml(cot.data_emissao || cot.data_cotacao || "-")} · Status: ${escapeHtml(cot.status || "Importada")}
+      Data: ${escapeHtml(cot.data_emissao || cot.data_cotacao || "-")} · Frete: ${escapeHtml(cot.frete || "Não informado")} · Status: ${escapeHtml(cot.status || "Importada")}
     </p>
     ${cot.observacoes ? `<p style="margin-bottom:0.8rem;">${escapeHtml(cot.observacoes)}</p>` : ""}
     <div class="table-container" style="max-height:280px;">
@@ -779,7 +779,7 @@ function renderHistoricoCotacoes() {
   const busca = ($("#busca-cotacoes")?.value || "").trim().toLowerCase();
 
   const filtradas = state.cotacoes.filter((c) => {
-    const txt = `${c.numero || ""} ${c.processo || ""} ${c.fornecedor_nome || ""} ${c.data_emissao || c.data_cotacao || ""} ${c.observacoes || ""}`.toLowerCase();
+    const txt = `${c.numero || ""} ${c.processo || ""} ${c.fornecedor_nome || ""} ${c.data_emissao || c.data_cotacao || ""} ${c.frete || ""} ${c.observacoes || ""}`.toLowerCase();
     return !busca || txt.includes(busca);
   });
 
@@ -797,7 +797,7 @@ function renderHistoricoCotacoes() {
             <span><span class="code-tag">${escapeHtml(c.numero || c.processo || `Cotação #${c.id}`)}</span> · ${escapeHtml(c.fornecedor_nome || "Fornecedor não informado")}</span>
             <span class="price-tag">${formatCurrency(c.valor_total || 0)}</span>
           </div>
-          <div class="mat-card-meta">${escapeHtml(c.data_emissao || c.data_cotacao || "-")} · ${escapeHtml(c.status || "Importada")}</div>
+          <div class="mat-card-meta">Data: ${escapeHtml(c.data_emissao || c.data_cotacao || "-")} · Frete: ${escapeHtml(c.frete || "Não informado")} · ${escapeHtml(c.status || "Importada")}</div>
         </div>
       `;
     })
@@ -967,12 +967,39 @@ async function lerXlsxBaseItens(file, nomeAba) {
     .filter((x) => x.nome);
 }
 
+function recalcularTotalPreviewPdf() {
+  const rows = $$("#pdf-preview-rows tr");
+  let soma = 0;
+  rows.forEach((tr) => {
+    const incluir = tr.querySelector(".pdf-include")?.checked;
+    const qtd = parseNumberBR(tr.querySelector('[data-field="quantidade"]')?.value || 1) || 1;
+    const vUnit = parseNumberBR(tr.querySelector('[data-field="valor_unitario"]')?.value || 0);
+    const sub = qtd * vUnit;
+    const totCell = tr.querySelector(".pdf-row-total");
+    if (totCell) totCell.textContent = formatCurrency(sub);
+    if (incluir) soma += sub;
+  });
+  if ($("#pdf-preview-total-calc")) {
+    $("#pdf-preview-total-calc").textContent = formatCurrency(soma);
+  }
+}
+
 async function processarPreviewPdf(file) {
   setFeedback("#import-cot-feedback", `Lendo PDF "${escapeHtml(file.name)}"...`, "info", true);
   const fd = new FormData();
   fd.append("file", file);
   const res = await apiRequest("/cotacoes/pdf/preview", { method: "POST", body: fd });
   state.pdfPreview = res;
+
+  if (res.cabecalho?.data_emissao && $("#data-import-cotacao") && !$("#data-import-cotacao").value) {
+    $("#data-import-cotacao").value = res.cabecalho.data_emissao;
+  }
+  if (res.cabecalho?.numero && $("#proc-import-cotacao") && !$("#proc-import-cotacao").value) {
+    $("#proc-import-cotacao").value = res.cabecalho.numero;
+  }
+  if (res.cabecalho?.fornecedor && $("#forn-padrao-cotacao") && !$("#forn-padrao-cotacao").value) {
+    $("#forn-padrao-cotacao").value = res.cabecalho.fornecedor;
+  }
 
   const panel = $("#pdf-preview-panel");
   if (panel) {
@@ -983,31 +1010,40 @@ async function processarPreviewPdf(file) {
     if ($("#pdf-preview-meta")) {
       $("#pdf-preview-meta").innerHTML = `
         <span>Arquivo: <strong>${escapeHtml(res.nome_arquivo || file.name)}</strong></span>
-        <span>Fornecedor detectado: <strong>${escapeHtml(res.cabecalho?.fornecedor || "Não informado")}</strong></span>
+        <span>Fornecedor: <strong>${escapeHtml(res.cabecalho?.fornecedor || "Não informado")}</strong></span>
         <span>Nº/Processo: <strong>${escapeHtml(res.cabecalho?.numero || "Não informado")}</strong></span>
-        <span>Total estimado: <strong>${formatCurrency(res.valor_total_estimado || 0)}</strong></span>
+        <span>Data: <strong>${escapeHtml(res.cabecalho?.data_emissao || "Não informada")}</strong></span>
+        <span>Frete: <strong>${escapeHtml(res.cabecalho?.frete || "Não informado")}</strong></span>
+        <span>Total: <strong id="pdf-preview-total-calc">${formatCurrency(res.valor_total_estimado || 0)}</strong></span>
       `;
     }
     if ($("#pdf-preview-rows")) {
       $("#pdf-preview-rows").innerHTML = (res.itens || [])
-        .map(
-          (it, idx) => `
-          <tr data-pdf-idx="${idx}">
-            <td><input type="text" data-field="tag" value="${escapeHtml(it.tag || "")}" /></td>
-            <td><textarea data-field="descricao">${escapeHtml(it.descricao || "")}</textarea></td>
-            <td><input type="number" step="0.01" data-field="quantidade" value="${escapeHtml(it.quantidade ?? 1)}" /></td>
-            <td><input type="text" data-field="unidade" value="${escapeHtml(it.unidade || "UN")}" /></td>
-            <td><input type="number" step="0.01" class="price" data-field="valor_unitario" value="${escapeHtml(it.valor_unitario ?? 0)}" /></td>
-            <td><input type="text" data-field="prazo_entrega" value="${escapeHtml(it.prazo_entrega || "")}" /></td>
-            <td><input type="text" data-field="fabricante" value="${escapeHtml(it.fabricante || "")}" /></td>
-            <td>${escapeHtml([it.dn ? `DN ${it.dn}` : "", it.de ? `DE ${it.de}` : "", it.pn ? `PN ${it.pn}` : ""].filter(Boolean).join(" · ") || "—")}</td>
-            <td>1</td>
-            <td><span class="pdf-confidence ${it.alerta ? "baixo" : "alto"}">${it.alerta ? "Revisar" : "OK"}</span></td>
-            <td><input type="checkbox" class="pdf-include" ${it.alerta ? "" : "checked"} /></td>
-          </tr>
-        `
-        )
+        .map((it, idx) => {
+          const qtd = Number(it.quantidade ?? 1) || 1;
+          const vUnit = Number(it.valor_unitario ?? 0) || 0;
+          const vTot = Number(it.valor_total ?? qtd * vUnit) || qtd * vUnit;
+          return `
+            <tr data-pdf-idx="${idx}">
+              <td><input type="text" data-field="tag" value="${escapeHtml(it.tag || "")}" /></td>
+              <td><textarea data-field="descricao">${escapeHtml(it.descricao || "")}</textarea></td>
+              <td><input type="number" step="0.01" data-field="quantidade" value="${escapeHtml(qtd)}" /></td>
+              <td><input type="text" data-field="unidade" value="${escapeHtml(it.unidade || "UN")}" /></td>
+              <td><input type="number" step="0.01" class="price" data-field="valor_unitario" value="${escapeHtml(vUnit)}" /></td>
+              <td class="pdf-row-total">${formatCurrency(vTot)}</td>
+              <td><input type="text" data-field="prazo_entrega" value="${escapeHtml(it.prazo_entrega || "")}" /></td>
+              <td><input type="text" data-field="fabricante" value="${escapeHtml(it.fabricante || "")}" /></td>
+              <td><span class="pdf-confidence ${it.alerta ? "baixo" : "alto"}">${it.alerta ? "Revisar" : "OK"}</span></td>
+              <td><input type="checkbox" class="pdf-include" ${it.alerta ? "" : "checked"} /></td>
+            </tr>
+          `;
+        })
         .join("");
+
+      $$("#pdf-preview-rows input, #pdf-preview-rows textarea").forEach((el) => {
+        el.addEventListener("input", recalcularTotalPreviewPdf);
+        el.addEventListener("change", recalcularTotalPreviewPdf);
+      });
     }
     if ($("#pdf-preview-warnings")) {
       $("#pdf-preview-warnings").textContent = res.duplicada_mensagem || "";
@@ -1016,7 +1052,7 @@ async function processarPreviewPdf(file) {
 
   setFeedback(
     "#import-cot-feedback",
-    `Pré-leitura concluída: <strong>${res.itens?.length || 0}</strong> item(ns) encontrados. Confira abaixo antes de importar.`,
+    `Pré-leitura concluída: <strong>${res.itens?.length || 0}</strong> item(ns) encontrados. Confira data, frete, unidades e valores antes de importar.`,
     "success"
   );
 }
@@ -1659,6 +1695,7 @@ function bindAcoes() {
     try {
       const numero = ($("#proc-import-cotacao")?.value || state.pdfPreview.cabecalho?.numero || "").trim();
       const data_emissao = ($("#data-import-cotacao")?.value || state.pdfPreview.cabecalho?.data_emissao || "").trim();
+      const frete = state.pdfPreview.cabecalho?.frete || "";
       const fornecedor =
         ($("#forn-padrao-cotacao")?.value || state.pdfPreview.cabecalho?.fornecedor || "Fornecedor PDF").trim();
 
@@ -1671,7 +1708,8 @@ function bindAcoes() {
             fornecedor,
             data_emissao,
             data_cotacao: data_emissao,
-            observacoes: `PDF conferido: ${state.pdfPreview.nome_arquivo || ""}`
+            frete,
+            observacoes: `PDF conferido: ${state.pdfPreview.nome_arquivo || ""} · Frete: ${frete || "Não informado"}`
           },
           hash_arquivo: state.pdfPreview.hash_arquivo || null,
           nome_arquivo: state.pdfPreview.nome_arquivo || null,
