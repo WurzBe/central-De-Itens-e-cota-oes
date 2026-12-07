@@ -39,3 +39,10 @@ TESTES EXECUTADOS NESTA ENTREGA
 
 OBSERVAÇÃO
 Esta atualização não altera o schema do banco de dados. Faça backup antes de substituir os arquivos e teste primeiro com cópia do banco.
+
+CORREÇÃO DE LEITURA CONAUT
+- A tabela de resumo da proposta é usada para identificar o item e os preços.
+- A página de especificações é associada ao item, sem transformar cada linha técnica em material separado.
+- TAG e especificações técnicas aparecem na conferência editável.
+- O item só é enviado ao cadastro/cotação depois da confirmação do usuário.
+- Faça backup do banco central.db antes de substituir os arquivos.

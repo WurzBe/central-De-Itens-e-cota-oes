@@ -360,7 +360,7 @@
             <label>Data da cotação <input type="date" id="data-import-cotacao" /></label>
             <label class="span-2">Fornecedor padrão (se não houver coluna de fornecedor) <input type="text" id="forn-padrao-cotacao" placeholder="Ex: Fornecedor ABC" /></label>
             <label class="checkbox-row span-2">
-              <input type="checkbox" id="criar-mat-faltantes" checked /> Cadastrar automaticamente materiais não encontrados no catálogo
+              <input type="checkbox" id="criar-mat-faltantes" checked /> Criar no catálogo somente os materiais dos itens aprovados nesta conferência
             </label>
             <button type="submit" id="btn-submit-import-cotacao" class="btn-primary span-2">
               🚀 Importar Planilha de Cotação
@@ -373,7 +373,7 @@
               <span class="pdf-preview-tag">Não salvo ainda</span>
             </div>
             <div class="pdf-preview-meta" id="pdf-preview-meta"></div>
-            <div class="table-wrap"><table class="pdf-preview-table"><thead><tr><th>Item / Código</th><th>Descrição</th><th>Qtd.</th><th>Un.</th><th>Preço unitário</th><th>Prazo</th><th>Página</th><th>Leitura</th><th>Incluir</th></tr></thead><tbody id="pdf-preview-rows"></tbody></table></div>
+            <div class="table-wrap"><table class="pdf-preview-table"><thead><tr><th>Item / Código</th><th>Descrição</th><th>Qtd.</th><th>Un.</th><th>Preço unitário</th><th>Prazo</th><th>TAG</th><th>Especificações técnicas</th><th>Página</th><th>Leitura</th><th>Incluir</th></tr></thead><tbody id="pdf-preview-rows"></tbody></table></div>
             <div class="pdf-preview-actions"><button type="button" id="btn-cancelar-preview" class="btn-secondary">Cancelar</button><button type="button" id="btn-confirmar-preview" class="btn-primary">Conferi — importar itens selecionados</button></div>
             <div id="pdf-preview-warnings" class="muted-text"></div>
           </section>

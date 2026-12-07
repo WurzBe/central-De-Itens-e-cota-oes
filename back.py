@@ -2143,8 +2143,36 @@ def _parse_itens_pdf_layout(texto: str, fornecedor: str = ""):
             if qtd and len(nums) >= 2 and desc:
                 unit, total = nums[0], nums[1]
                 if abs(qtd * unit - total) <= max(.10, total * .015):
-                    saida.append({"codigo":item_no,"descricao":" ".join(desc).strip()[:1200],"quantidade":qtd,"unidade":"un",
-                                  "preco_unitario":unit,"prazo_entrega":prazo,"total_calculado":round(qtd*unit,2),"total_documento":total})
+                    # A página seguinte da CONAUT contém os campos técnicos do mesmo item.
+                    # Eles são preservados como especificação, nunca tratados como itens separados.
+                    especificacoes = []
+                    tag = item_no
+                    marcador_specs = next(
+                        (k for k, ln in enumerate(linhas)
+                         if re.search(r"\bCODIGO\s*:", ln, re.I)
+                         and k > ini),
+                        None,
+                    )
+                    if marcador_specs is not None:
+                        fim_specs = next(
+                            (k for k in range(marcador_specs + 1, len(linhas))
+                             if _norm_sem_acento(linhas[k]).startswith("dados de processo")
+                             or _norm_sem_acento(linhas[k]).startswith("observacoes do item")),
+                            min(len(linhas), marcador_specs + 80),
+                        )
+                        especificacoes = linhas[marcador_specs:fim_specs]
+                    saida.append({
+                        "codigo": "",
+                        "tag": tag,
+                        "descricao": " ".join(desc).strip()[:1200],
+                        "descricao_tecnica": " | ".join(especificacoes)[:5000],
+                        "quantidade": qtd,
+                        "unidade": "un",
+                        "preco_unitario": unit,
+                        "prazo_entrega": prazo,
+                        "total_calculado": round(qtd*unit,2),
+                        "total_documento": total,
+                    })
             i = max(j, i + 1)
         return saida
     return []
@@ -2352,6 +2380,8 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                     "descricao": desc_v,
                     "dn": dn_v,
                     "de": de_v,
+                    "descricao_tecnica": str(obj.get("descricao_tecnica") or "").strip(),
+                    "tag": str(obj.get("tag") or "").strip(),
                     "quantidade": qtd_v,
                     "unidade": str(obj.get("unidade") or obj.get("unid") or "un").strip() or "un",
                     "fornecedor": forn_item,
@@ -2548,7 +2578,9 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
                 descricao=reg.get("descricao", ""),
                 dn=reg.get("dn", ""),
                 de=reg.get("de", ""),
-                descricao_tecnica=obs_item,
+                descricao_tecnica=" | ".join(
+                    x for x in [reg.get("descricao_tecnica", ""), obs_item] if x
+                ),
                 criar_se_nao_existir=body.criar_materiais_faltantes,
                 sobrescrever_existentes=False,
             )
@@ -2568,6 +2600,10 @@ def importar_cotacoes_planilha_json(body: ImportCotacaoJsonIn):
 
             fid = _obter_ou_criar_fornecedor(reg["fornecedor"])
             obs_linha = f"Importado: {body.filename or 'arquivo'}"
+            if reg.get("tag"):
+                obs_linha = f"TAG: {reg['tag']} | {obs_linha}"
+            if reg.get("descricao_tecnica"):
+                obs_linha = f"{obs_linha} | Especificações: {reg['descricao_tecnica']}"
             if reg.get("frete"):
                 obs_linha = f"Frete: {reg['frete']} | {obs_linha}"
 

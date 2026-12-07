@@ -1851,7 +1851,7 @@ function renderPdfPreview(data) {
 function lerItensRevisadosPdf() {
   return [...document.querySelectorAll("#pdf-preview-rows tr")].filter(tr => tr.querySelector('[data-field="incluir"]')?.checked).map(tr => {
     const get = (f) => tr.querySelector(`[data-field="${f}"]`)?.value ?? "";
-    return { codigo:get("codigo"), descricao:get("descricao"), quantidade:Number(get("quantidade")), unidade:get("unidade") || "un", preco_unitario:Number(String(get("preco_unitario")).replace(/\./g,".").replace(",",".")), prazo_entrega:get("prazo_entrega") };
+    return { codigo:get("codigo"), tag:get("tag"), descricao:get("descricao"), descricao_tecnica:get("descricao_tecnica"), quantidade:Number(get("quantidade")), unidade:get("unidade") || "un", preco_unitario:Number(String(get("preco_unitario")).replace(/\./g,".").replace(",",".")), prazo_entrega:get("prazo_entrega") };
   }).filter(it => it.descricao.trim() && Number.isFinite(it.quantidade) && it.quantidade > 0 && Number.isFinite(it.preco_unitario) && it.preco_unitario > 0);
 }
 

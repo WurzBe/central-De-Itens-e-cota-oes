@@ -471,3 +471,19 @@ tbody tr.selected { background: rgba(242, 117, 39, 0.18); }
 .pdf-confidence.alto { color:#4ade80; } .pdf-confidence.medio { color:#fbbf24; } .pdf-confidence.baixo { color:#fb7185; }
 .pdf-preview-actions { justify-content:flex-end; margin-top:1rem; }
 .pdf-preview-warnings { margin-top:.65rem; }
+
+/* Prévia de PDF: campos técnicos editáveis sem alterar o tema original */
+.pdf-preview-table textarea {
+  min-width: 260px;
+  width: 100%;
+  min-height: 54px;
+  resize: vertical;
+  color: var(--text, #e8edf5);
+  background: var(--input-bg, #111827);
+  border: 1px solid var(--border, #2b3748);
+  border-radius: 8px;
+  padding: 8px;
+  font: inherit;
+  font-size: .82rem;
+}
+.pdf-preview-table input[data-field="tag"] { min-width: 78px; max-width: 100px; }
