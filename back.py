@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import re
 import sqlite3
@@ -9,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -42,7 +43,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.6.0")
+app = FastAPI(title="Central de Cotações API", version="2.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -648,6 +649,15 @@ class ImportarCotacaoJsonIn(BaseModel):
     itens: List[ItemImportacao] = Field(default_factory=list)
 
 
+class BackupPayloadIn(BaseModel):
+    materiais: List[Dict[str, Any]] = Field(default_factory=list)
+    fornecedores: List[Dict[str, Any]] = Field(default_factory=list)
+    vinculos: List[Dict[str, Any]] = Field(default_factory=list)
+    cotacoes: List[Dict[str, Any]] = Field(default_factory=list)
+    cotacao_itens: List[Dict[str, Any]] = Field(default_factory=list)
+    substituir_existentes: bool = False
+
+
 def classificar_grupo_tecnico(texto: str) -> Optional[str]:
     t = (texto or "").lower()
     if any(
@@ -832,6 +842,82 @@ _UNID_RE = re.compile(
     re.IGNORECASE,
 )
 
+_RUÍDO_LINHA_PATTERNS = (
+    "condição de pagamento",
+    "condicao de pagamento",
+    "prazo de entrega",
+    "validade da proposta",
+    "validade",
+    "observações",
+    "observacoes",
+    "frete",
+    "impostos",
+    "icms",
+    "ipi",
+    "pis",
+    "cofins",
+    "ncm",
+    "lgpd",
+    "cgfc",
+    "cnpj",
+    "cpf",
+    "fone",
+    "telefone",
+    "e-mail",
+    "email",
+    "proposta",
+    "orçamento",
+    "orcamento",
+    "garantimos",
+    "atraso de pagamento",
+    "cancelado para pedidos",
+    "diária de até",
+    "diaria de ate",
+    "décimo por cento",
+    "decimo por cento",
+    "alimentação",
+    "alimentacao",
+    "fonte entrada",
+    "norma e classe de pressão",
+    "norma e classe de pressao",
+    "diâmetro nominal",
+    "diametro nominal",
+    "certificado de calibração",
+    "certificado de calibracao",
+    "data:",
+    "[tabelas]",
+)
+
+_SINAIS_ITEM_MATERIAL = (
+    "tubo",
+    "conexão",
+    "conexao",
+    "válvula",
+    "valvula",
+    "junta",
+    "flange",
+    "curva",
+    "registro",
+    "bomba",
+    "medidor",
+    "transmissor",
+    "manômetro",
+    "manometro",
+    "cabo",
+    "disjuntor",
+    "painel",
+    "hidrômetro",
+    "hidrometro",
+    "reservatório",
+    "reservatorio",
+    "pead",
+    "pvc",
+    "aço carbono",
+    "aco carbono",
+    "ferro dúctil",
+    "ferro ductil",
+)
+
 
 def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
     linhas = [re.sub(r"\s+", " ", ln).strip() for ln in (texto or "").splitlines() if ln.strip()]
@@ -865,46 +951,19 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 fornecedor = m_forn.group(1).strip()[:120]
 
     itens: List[Dict[str, Any]] = []
-    ignorar_palavras = (
-        "subtotal",
-        "total geral",
-        "valor total",
-        "condicoes de pagamento",
-        "condições de pagamento",
-        "prazo de entrega",
-        "validade da proposta",
-        "validade",
-        "observacoes",
-        "observações",
-        "frete",
-        "impostos",
-        "icms",
-        "ipi",
-        "pis",
-        "cofins",
-        "cnpj",
-        "cpf",
-        "fone",
-        "telefone",
-        "e-mail",
-        "email",
-        "proposta",
-        "orçamento",
-        "orcamento",
-        "garantimos",
-        "atraso de pagamento",
-        "cancelado para pedidos",
-        "data:",
-        "[tabelas]",
-    )
 
     for ln in linhas:
         low = ln.lower()
-        if any(p in low for p in ignorar_palavras):
+        if any(p in low for p in _RUÍDO_LINHA_PATTERNS):
             continue
 
+        tem_moeda_ou_unid = bool(re.search(r"\bR\$", ln, re.IGNORECASE)) or bool(_UNID_RE.search(ln))
+        tem_nome_material = any(s in low for s in _SINAIS_ITEM_MATERIAL)
         nums = [_parse_float_br(m.group(1)) for m in _NUM_RE.finditer(ln)]
-        if len(nums) < 2:
+
+        if not (tem_moeda_ou_unid or tem_nome_material):
+            continue
+        if len(nums) < 2 and not tem_moeda_ou_unid:
             continue
 
         unidade = "UN"
@@ -916,9 +975,9 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
             elif unidade == "UND":
                 unidade = "UN"
 
-        qtd = nums[0] if nums[0] > 0 else 1.0
-        v_unit = max(0.0, nums[-2])
-        v_total = max(0.0, nums[-1])
+        qtd = nums[0] if (nums and nums[0] > 0) else 1.0
+        v_unit = max(0.0, nums[-2]) if len(nums) >= 2 else 0.0
+        v_total = max(0.0, nums[-1]) if len(nums) >= 1 else 0.0
 
         if qtd > 0 and v_unit > 0 and v_total > 0 and abs((qtd * v_unit) - v_total) > max(0.05, 0.02 * v_total):
             if len(nums) >= 3 and nums[-3] > 0 and abs((nums[-3] * nums[-2]) - v_total) <= max(0.05, 0.02 * v_total):
@@ -934,11 +993,12 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
         desc_limpa = re.sub(r"\s*\|\s*", " ", desc_limpa)
         desc_limpa = re.sub(r"\s+", " ", desc_limpa).strip(" -|;:")
 
-        if len(desc_limpa) < 5 or re.fullmatch(r"[A-Za-zÀ-ÿçÇ\s()/%.-]{1,28}[:/]\s*", desc_limpa):
+        if len(desc_limpa) < 6 or re.fullmatch(r"[A-Za-zÀ-ÿçÇ\s()/%.-]{1,32}[:/]\s*", desc_limpa):
             continue
 
         specs = extrair_especificacoes_tecnicas(desc_limpa)
         grupo = classificar_grupo_tecnico(desc_limpa)
+        alerta = v_total <= 0 and v_unit <= 0
 
         itens.append(
             {
@@ -958,7 +1018,7 @@ def parsear_cotacao_texto(texto: str) -> Dict[str, Any]:
                 "criar_novo_material": False,
                 "aprovado_revisado": False,
                 "bloqueio_tecnico": False,
-                "alerta": v_total <= 0 and v_unit <= 0,
+                "alerta": alerta,
             }
         )
 
@@ -1067,6 +1127,114 @@ def _verificar_duplicidade(
                 return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{r.get('num_ref')}' (ID #{r['id']})."
 
     return False, None
+
+
+@app.get("/api/backup/exportar")
+def exportar_backup():
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM materiais ORDER BY id ASC")
+        materiais = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+
+        cur.execute("SELECT * FROM fornecedores ORDER BY id ASC")
+        fornecedores = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+
+        cur.execute("SELECT * FROM material_fornecedor_vinculos ORDER BY id ASC")
+        vinculos = _rows_to_dicts(cur, cur.fetchall())
+
+        cur.execute("SELECT * FROM cotacoes ORDER BY id ASC")
+        cotacoes = _rows_to_dicts(cur, cur.fetchall())
+
+        cur.execute("SELECT * FROM cotacao_itens ORDER BY id ASC")
+        cotacao_itens = _rows_to_dicts(cur, cur.fetchall())
+
+        payload = {
+            "versao": "2.7.0",
+            "exportado_em": _now_iso(),
+            "materiais": materiais,
+            "fornecedores": fornecedores,
+            "vinculos": vinculos,
+            "cotacoes": cotacoes,
+            "cotacao_itens": cotacao_itens,
+        }
+        return JSONResponse(
+            content=payload,
+            headers={"Content-Disposition": f'attachment; filename="backup_central_{_today_str()}.json"'},
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/api/backup/restaurar")
+def restaurar_backup(payload: BackupPayloadIn):
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        if payload.substituir_existentes:
+            cur.execute("DELETE FROM cotacao_itens")
+            cur.execute("DELETE FROM cotacoes")
+            cur.execute("DELETE FROM material_fornecedor_vinculos")
+            cur.execute("DELETE FROM fornecedores")
+            cur.execute("DELETE FROM materiais")
+
+        mat_id_map: Dict[int, int] = {}
+        forn_id_map: Dict[int, int] = {}
+        cot_id_map: Dict[int, int] = {}
+
+        for m in payload.materiais:
+            old_id = m.get("id")
+            novo_id = _insert_dynamic(conn, "materiais", m, return_id=True)
+            if old_id is not None and novo_id is not None:
+                mat_id_map[int(old_id)] = int(novo_id)
+
+        for f in payload.fornecedores:
+            old_id = f.get("id")
+            novo_id = _insert_dynamic(conn, "fornecedores", f, return_id=True)
+            if old_id is not None and novo_id is not None:
+                forn_id_map[int(old_id)] = int(novo_id)
+
+        for v in payload.vinculos:
+            v_copy = dict(v)
+            if v_copy.get("material_id") is not None:
+                v_copy["material_id"] = mat_id_map.get(int(v_copy["material_id"]), v_copy["material_id"])
+            if v_copy.get("fornecedor_id") is not None:
+                v_copy["fornecedor_id"] = forn_id_map.get(int(v_copy["fornecedor_id"]), v_copy["fornecedor_id"])
+            _insert_dynamic(conn, "material_fornecedor_vinculos", v_copy, return_id=False)
+
+        for c in payload.cotacoes:
+            old_id = c.get("id")
+            c_copy = dict(c)
+            if c_copy.get("fornecedor_id") is not None:
+                c_copy["fornecedor_id"] = forn_id_map.get(int(c_copy["fornecedor_id"]), c_copy["fornecedor_id"])
+            novo_id = _insert_dynamic(conn, "cotacoes", c_copy, return_id=True)
+            if old_id is not None and novo_id is not None:
+                cot_id_map[int(old_id)] = int(novo_id)
+
+        for it in payload.cotacao_itens:
+            it_copy = dict(it)
+            if it_copy.get("cotacao_id") is not None:
+                it_copy["cotacao_id"] = cot_id_map.get(int(it_copy["cotacao_id"]), it_copy["cotacao_id"])
+            if it_copy.get("material_id") is not None:
+                it_copy["material_id"] = mat_id_map.get(int(it_copy["material_id"]), it_copy["material_id"])
+            if it_copy.get("fornecedor_id") is not None:
+                it_copy["fornecedor_id"] = forn_id_map.get(int(it_copy["fornecedor_id"]), it_copy["fornecedor_id"])
+            _insert_dynamic(conn, "cotacao_itens", it_copy, return_id=False)
+
+        conn.commit()
+        return {
+            "ok": True,
+            "materiais": len(payload.materiais),
+            "fornecedores": len(payload.fornecedores),
+            "vinculos": len(payload.vinculos),
+            "cotacoes": len(payload.cotacoes),
+            "cotacao_itens": len(payload.cotacao_itens),
+        }
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Erro ao restaurar backup: {exc}") from exc
+    finally:
+        conn.close()
 
 
 @app.get("/api/materiais")
