@@ -487,3 +487,10 @@ tbody tr.selected { background: rgba(242, 117, 39, 0.18); }
   font-size: .82rem;
 }
 .pdf-preview-table input[data-field="tag"] { min-width: 78px; max-width: 100px; }
+.toast.success { border-color: #22c55e; }
+.toast.error { border-color: #ef4444; }
+.import-feedback.info {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+  color: #bae6fd;
+}

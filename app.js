@@ -72,7 +72,7 @@ function showToast(msg, type = "info") {
   const el = $("#toast");
   if (!el) return;
   el.textContent = msg;
-  el.className = `toast toast-${type}`;
+  el.className = `toast ${type}`;
   el.classList.remove("hidden");
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(() => {
@@ -80,12 +80,13 @@ function showToast(msg, type = "info") {
   }, 3500);
 }
 
-function setFeedback(selector, htmlOrText, type = "info") {
+function setFeedback(selector, htmlOrText, type = "info", loading = false) {
   const box = $(selector);
   if (!box) return;
-  box.className = `import-feedback feedback-${type}`;
+  box.className = `import-feedback ${type}`;
   box.classList.remove("hidden");
-  box.innerHTML = htmlOrText;
+  const spin = loading ? `<span class="spinner"></span>` : "";
+  box.innerHTML = `${spin}<div>${htmlOrText}</div>`;
 }
 
 async function apiRequest(path, options = {}) {
@@ -145,13 +146,10 @@ function popularSelectsEstaticos() {
   fill("#novo-mat-aplic", aplicacoes, "Selecione...");
   fill("#vinc-tipo-select", relacoes);
 
-  const dataVinc = $("#vinc-data-input");
-  const dataMan = $("#cot-man-data");
-  const dataImp = $("#data-import-cotacao");
   const hoje = new Date().toISOString().slice(0, 10);
-  if (dataVinc && !dataVinc.value) dataVinc.value = hoje;
-  if (dataMan && !dataMan.value) dataMan.value = hoje;
-  if (dataImp && !dataImp.value) dataImp.value = hoje;
+  if ($("#vinc-data-input") && !$("#vinc-data-input").value) $("#vinc-data-input").value = hoje;
+  if ($("#cot-man-data") && !$("#cot-man-data").value) $("#cot-man-data").value = hoje;
+  if ($("#data-import-cotacao") && !$("#data-import-cotacao").value) $("#data-import-cotacao").value = hoje;
 }
 
 function atualizarKpis() {
@@ -195,7 +193,6 @@ function atualizarSelectsDinamicos() {
 
   if ($("#vinc-mat-select")) $("#vinc-mat-select").innerHTML = matOptions;
   if ($("#cot-item-mat")) $("#cot-item-mat").innerHTML = matOptions;
-  if ($("#comp-mat-select")) $("#comp-mat-select").innerHTML = matOptions;
 
   const fornOptions =
     `<option value="">Selecione um fornecedor...</option>` +
@@ -216,44 +213,39 @@ async function carregarTudo() {
       apiRequest("/materiais"),
       apiRequest("/fornecedores"),
       apiRequest("/cotacoes"),
-      apiRequest("/vinculos")
+      apiRequest("/vinculos"),
+      apiRequest("/comparativo")
     ]);
 
-    const [matsRes, fornsRes, cotsRes, vincsRes] = resultados;
+    const [matsRes, fornsRes, cotsRes, vincsRes, compRes] = resultados;
 
     if (matsRes.status === "fulfilled") {
       state.materiais = Array.isArray(matsRes.value) ? matsRes.value : matsRes.value?.itens || [];
-    } else {
-      showToast(`Erro ao carregar materiais: ${matsRes.reason.message}`, "error");
     }
-
     if (fornsRes.status === "fulfilled") {
       state.fornecedores = Array.isArray(fornsRes.value) ? fornsRes.value : fornsRes.value?.itens || [];
-    } else {
-      showToast(`Erro ao carregar fornecedores: ${fornsRes.reason.message}`, "error");
     }
-
     if (cotsRes.status === "fulfilled") {
       state.cotacoes = Array.isArray(cotsRes.value) ? cotsRes.value : cotsRes.value?.itens || [];
-    } else {
-      showToast(`Erro ao carregar cotações: ${cotsRes.reason.message}`, "error");
     }
-
     if (vincsRes.status === "fulfilled") {
       state.vinculos = Array.isArray(vincsRes.value) ? vincsRes.value : vincsRes.value?.itens || [];
-    } else {
-      showToast(`Erro ao carregar vínculos: ${vincsRes.reason.message}`, "error");
+    }
+    if (compRes.status === "fulfilled") {
+      state.comparativoItens = Array.isArray(compRes.value) ? compRes.value : [];
     }
 
     if (state.materialSelecionado) {
       state.materialSelecionado =
         state.materiais.find((m) => String(m.id) === String(state.materialSelecionado.id)) || null;
       renderDetalheMaterial(state.materialSelecionado);
+      renderFormEdicaoMaterial(state.materialSelecionado);
     }
 
     if (state.fornecedorSelecionado) {
       state.fornecedorSelecionado =
         state.fornecedores.find((f) => String(f.id) === String(state.fornecedorSelecionado.id)) || null;
+      renderFormEdicaoFornecedor(state.fornecedorSelecionado);
     }
 
     if (state.cotacaoSelecionada) {
@@ -274,6 +266,29 @@ async function carregarTudo() {
   } catch (err) {
     showToast(`Erro ao carregar dados: ${err.message}`, "error");
   }
+}
+
+function resumoPrecoMaterial(matId) {
+  const itens = state.comparativoItens.filter(
+    (it) => it.material_id !== null && it.material_id !== undefined && String(it.material_id) === String(matId)
+  );
+  if (!itens.length) {
+    return { menorPreco: null, melhorFornecedor: "—", qtdCots: 0 };
+  }
+  let melhor = itens[0];
+  for (const it of itens) {
+    const vAtual = Number(it.valor_unitario ?? it.preco_unitario ?? 0);
+    const vMelhor = Number(melhor.valor_unitario ?? melhor.preco_unitario ?? 0);
+    if (vAtual > 0 && (vMelhor <= 0 || vAtual < vMelhor)) {
+      melhor = it;
+    }
+  }
+  const precoNum = Number(melhor.valor_unitario ?? melhor.preco_unitario ?? 0);
+  return {
+    menorPreco: precoNum > 0 ? precoNum : null,
+    melhorFornecedor: melhor.fornecedor_nome || "—",
+    qtdCots: itens.length
+  };
 }
 
 function getMateriaisFiltrados() {
@@ -318,16 +333,70 @@ function renderDetalheMaterial(mat) {
     box.innerHTML = `<div class="empty-state">Selecione um material na lista ao lado para ver os detalhes.</div>`;
     return;
   }
+
   const desc = mat.nome || mat.descricao || "Sem descrição";
   const vincsMat = state.vinculos.filter((v) => String(v.material_id) === String(mat.id));
+  const itensCotMat = state.comparativoItens.filter((it) => String(it.material_id) === String(mat.id));
+  const resPreco = resumoPrecoMaterial(mat.id);
+
   box.innerHTML = `
-    <h3>${escapeHtml(desc)}</h3>
-    <p class="muted-text">Código: <strong>${escapeHtml(mat.codigo || `#${mat.id}`)}</strong> · Unidade: <strong>${escapeHtml(mat.unidade || "UN")}</strong></p>
-    <hr />
-    <p><strong>Categoria / Grupo:</strong> ${escapeHtml(mat.categoria || mat.grupo_tecnico || "-")}</p>
-    <p><strong>Especificação:</strong> ${escapeHtml(mat.especificacao || mat.descricao_tecnica || "-")}</p>
-    <p><strong>Status:</strong> ${escapeHtml(mat.status || "Em revisão")}</p>
-    <p><strong>Fornecedores vinculados:</strong> ${vincsMat.length}</p>
+    <div class="detail-header">
+      <div>
+        <span class="code-tag">${escapeHtml(mat.codigo || `#${mat.id}`)}</span>
+        <h3>${escapeHtml(desc)}</h3>
+      </div>
+      <span class="pill">${escapeHtml(mat.status || "Em revisão")}</span>
+    </div>
+
+    <div class="pills">
+      <span class="pill">Unidade: ${escapeHtml(mat.unidade || "UN")}</span>
+      ${mat.categoria || mat.grupo_tecnico ? `<span class="pill">${escapeHtml(mat.categoria || mat.grupo_tecnico)}</span>` : ""}
+      ${mat.dn ? `<span class="pill">DN ${escapeHtml(mat.dn)}</span>` : ""}
+      ${mat.pn ? `<span class="pill">PN ${escapeHtml(mat.pn)}</span>` : ""}
+    </div>
+
+    <div class="detail-kpis">
+      <div class="mini-kpi">
+        <span>Menor Preço Unit.</span>
+        <strong>${resPreco.menorPreco !== null ? formatCurrency(resPreco.menorPreco) : "—"}</strong>
+      </div>
+      <div class="mini-kpi">
+        <span>Cotações / Vínculos</span>
+        <strong>${resPreco.qtdCots} / ${vincsMat.length}</strong>
+      </div>
+    </div>
+
+    <p class="muted-text" style="margin-bottom:0.75rem;">
+      <strong>Especificação:</strong> ${escapeHtml(mat.especificacao || mat.descricao_tecnica || "Não informada")}
+    </p>
+
+    ${
+      itensCotMat.length
+        ? `
+      <div class="table-container" style="max-height:240px;">
+        <table>
+          <thead>
+            <tr><th>Fornecedor</th><th>Cotação</th><th>Unit.</th><th>Total</th></tr>
+          </thead>
+          <tbody>
+            ${itensCotMat
+              .map(
+                (it) => `
+              <tr>
+                <td>${escapeHtml(it.fornecedor_nome || "-")}</td>
+                <td>${escapeHtml(it.cotacao_numero || `#${it.cotacao_id}`)}</td>
+                <td>${formatCurrency(it.valor_unitario ?? it.preco_unitario ?? 0)}</td>
+                <td>${formatCurrency(it.valor_total || 0)}</td>
+              </tr>
+            `
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    `
+        : `<p class="muted-text">Nenhuma cotação registrada para este material ainda.</p>`
+    }
   `;
 }
 
@@ -340,12 +409,12 @@ function renderCatalogo() {
   const inicio = (state.paginaAtual - 1) * porPagina;
   const paginaItens = filtrados.slice(inicio, inicio + porPagina);
 
-  const contador = $("#contador-resultados");
-  if (contador) contador.textContent = `${filtrados.length} material(is) encontrado(s)`;
-
-  const infoPag = $("#info-pagina");
-  if (infoPag) infoPag.textContent = `Página ${state.paginaAtual} de ${totalPaginas}`;
-
+  if ($("#contador-resultados")) {
+    $("#contador-resultados").textContent = `${filtrados.length} material(is) encontrado(s)`;
+  }
+  if ($("#info-pagina")) {
+    $("#info-pagina").textContent = `Página ${state.paginaAtual} de ${totalPaginas}`;
+  }
   if ($("#btn-pag-ant")) $("#btn-pag-ant").disabled = state.paginaAtual <= 1;
   if ($("#btn-pag-prox")) $("#btn-pag-prox").disabled = state.paginaAtual >= totalPaginas;
 
@@ -362,18 +431,19 @@ function renderCatalogo() {
       } else {
         tbodyEl.innerHTML = paginaItens
           .map((m) => {
-            const qtdVinc = state.vinculos.filter((v) => String(v.material_id) === String(m.id)).length;
+            const p = resumoPrecoMaterial(m.id);
+            const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
             return `
-          <tr class="selectable-row ${String(state.materialSelecionado?.id) === String(m.id) ? "selected" : ""}" data-mat-id="${escapeHtml(m.id)}">
-            <td>${escapeHtml(m.codigo || m.id)}</td>
-            <td>${escapeHtml(m.nome || m.descricao || "-")}</td>
-            <td>${escapeHtml(m.especificacao || m.grupo_tecnico || "-")}</td>
-            <td>${escapeHtml(m.dn || "—")}</td>
-            <td>${escapeHtml(m.pn || "—")}</td>
-            <td>${qtdVinc}</td>
-            <td>${escapeHtml(m.status || "Em revisão")}</td>
-          </tr>
-        `;
+              <tr class="${selected}" data-mat-id="${escapeHtml(m.id)}">
+                <td><span class="code-tag">${escapeHtml(m.codigo || m.id)}</span></td>
+                <td>${escapeHtml(m.nome || m.descricao || "-")}</td>
+                <td>${escapeHtml(m.material_fabricacao || m.especificacao || m.grupo_tecnico || "-")}</td>
+                <td>${p.menorPreco !== null ? formatCurrency(p.menorPreco) : "—"}</td>
+                <td>${escapeHtml(p.melhorFornecedor)}</td>
+                <td>${p.qtdCots}</td>
+                <td>${escapeHtml(m.status || "Em revisão")}</td>
+              </tr>
+            `;
           })
           .join("");
       }
@@ -383,41 +453,71 @@ function renderCatalogo() {
     cardsEl?.classList.remove("hidden");
     if (cardsEl) {
       if (!paginaItens.length) {
-        cardsEl.innerHTML = `<div class="card empty-state">Nenhum material encontrado com os filtros atuais.</div>`;
+        cardsEl.innerHTML = `<div class="mat-card"><div class="mat-card-meta">Nenhum material encontrado com os filtros atuais.</div></div>`;
       } else {
         cardsEl.innerHTML = paginaItens
-          .map(
-            (m) => `
-          <div class="card item-card selectable-card ${String(state.materialSelecionado?.id) === String(m.id) ? "selected" : ""}" data-mat-id="${escapeHtml(m.id)}">
-            <div class="card-top">
-              <strong>${escapeHtml(m.codigo || `#${m.id}`)}</strong>
-              <span class="badge">${escapeHtml(m.status || "Em revisão")}</span>
-            </div>
-            <div class="card-title">${escapeHtml(m.nome || m.descricao || "Sem descrição")}</div>
-            <div class="muted-text">${escapeHtml(m.especificacao || m.grupo_tecnico || m.unidade || "UN")}</div>
-          </div>
-        `
-          )
+          .map((m) => {
+            const p = resumoPrecoMaterial(m.id);
+            const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
+            return `
+              <div class="mat-card ${selected}" data-mat-id="${escapeHtml(m.id)}">
+                <div class="mat-card-top">
+                  <span><span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span> · ${escapeHtml(m.nome || m.descricao || "Sem descrição")}</span>
+                  <span class="price-tag">${p.menorPreco !== null ? formatCurrency(p.menorPreco) : m.unidade || "UN"}</span>
+                </div>
+                <div class="mat-card-meta">
+                  ${escapeHtml(m.categoria || m.grupo_tecnico || "Geral")} · ${escapeHtml(m.status || "Em revisão")}
+                  ${m.especificacao ? ` · ${escapeHtml(m.especificacao)}` : ""}
+                </div>
+              </div>
+            `;
+          })
           .join("");
       }
     }
   }
 }
 
-function preencherFormularioEdicaoMaterial(mat) {
-  state.materialSelecionado = mat || null;
-  const form = $("#form-editar-material");
-  if (!form) return;
+function renderFormEdicaoMaterial(mat) {
+  const container = $("#form-edicao-mat-container");
+  if (!container) return;
   if (!mat) {
-    form.reset();
+    container.innerHTML = `<p class="muted-text">Selecione um material na lista para editar.</p>`;
     return;
   }
-  if (form.elements.id) form.elements.id.value = mat.id ?? "";
-  if (form.elements.codigo) form.elements.codigo.value = mat.codigo ?? "";
-  if (form.elements.nome) form.elements.nome.value = mat.nome ?? mat.descricao ?? "";
-  if (form.elements.unidade) form.elements.unidade.value = mat.unidade ?? "UN";
-  if (form.elements.grupo_tecnico) form.elements.grupo_tecnico.value = mat.grupo_tecnico ?? mat.categoria ?? "";
-  if (form.elements.especificacao) form.elements.especificacao.value = mat.especificacao ?? "";
+
+  container.innerHTML = `
+    <h3>Editar Material</h3>
+    <form id="form-editar-material" class="form-grid">
+      <input type="hidden" name="id" value="${escapeHtml(mat.id)}" />
+      <label class="span-2">Descrição *
+        <input type="text" name="nome" value="${escapeHtml(mat.nome || mat.descricao || "")}" required />
+      </label>
+      <label>Código CAJ
+        <input type="text" name="codigo" value="${escapeHtml(mat.codigo || "")}" />
+      </label>
+      <label>Unidade
+        <input type="text" name="unidade" value="${escapeHtml(mat.unidade || "UN")}" />
+      </label>
+      <label>Categoria / Grupo
+        <input type="text" name="grupo_tecnico" value="${escapeHtml(mat.grupo_tecnico || mat.categoria || "")}" />
+      </label>
+      <label>Status
+        <select name="status">
+          <option value="Em revisão" ${(mat.status || "Em revisão") === "Em revisão" ? "selected" : ""}>Em revisão</option>
+          <option value="Validado" ${mat.status === "Validado" ? "selected" : ""}>Validado</option>
+          <option value="Inativo" ${mat.status === "Inativo" ? "selected" : ""}>Inativo</option>
+        </select>
+      </label>
+      <label class="span-2">Especificação técnica
+        <textarea name="especificacao" rows="3">${escapeHtml(mat.especificacao || mat.descricao_tecnica || "")}</textarea>
+      </label>
+      <button type="submit" class="btn-primary span-2">💾 Salvar alterações</button>
+    </form>
+    <div class="danger-zone">
+      <button type="button" class="btn-danger btn-excluir-mat" data-del-mat-id="${escapeHtml(mat.id)}">🗑️ Excluir material</button>
+    </div>
+  `;
 }
 
 function renderGestaoMateriais() {
@@ -435,38 +535,59 @@ function renderGestaoMateriais() {
   });
 
   if (!filtrados.length) {
-    listaEl.innerHTML = `<div class="card empty-state">Nenhum material na gestão.</div>`;
+    listaEl.innerHTML = `<div class="mat-card"><div class="mat-card-meta">Nenhum material na gestão.</div></div>`;
     return;
   }
 
   listaEl.innerHTML = filtrados
-    .map(
-      (m) => `
-    <div class="card item-card ${String(state.materialSelecionado?.id) === String(m.id) ? "selected" : ""}" data-edit-mat-id="${escapeHtml(m.id)}">
-      <div class="card-top">
-        <strong>${escapeHtml(m.codigo || `#${m.id}`)} — ${escapeHtml(m.nome || m.descricao || "")}</strong>
-        <button type="button" class="btn-secondary btn-excluir-mat" data-del-mat-id="${escapeHtml(m.id)}">Excluir</button>
-      </div>
-      <div class="muted-text">${escapeHtml(m.especificacao || m.unidade || "UN")} · ${escapeHtml(m.status || "Em revisão")}</div>
-    </div>
-  `
-    )
+    .map((m) => {
+      const selected = String(state.materialSelecionado?.id) === String(m.id) ? "selected" : "";
+      return `
+        <div class="mat-card ${selected}" data-edit-mat-id="${escapeHtml(m.id)}">
+          <div class="mat-card-top">
+            <span><span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span> · ${escapeHtml(m.nome || m.descricao || "")}</span>
+            <span class="price-tag">${escapeHtml(m.status || "Em revisão")}</span>
+          </div>
+          <div class="mat-card-meta">${escapeHtml(m.especificacao || m.unidade || "UN")}</div>
+        </div>
+      `;
+    })
     .join("");
 }
 
-function preencherFormularioEdicaoFornecedor(forn) {
-  state.fornecedorSelecionado = forn || null;
-  const form = $("#form-editar-fornecedor");
-  if (!form) return;
+function renderFormEdicaoFornecedor(forn) {
+  const container = $("#form-edicao-forn-container");
+  if (!container) return;
   if (!forn) {
-    form.reset();
+    container.innerHTML = `<p class="muted-text">Selecione um fornecedor para editar.</p>`;
     return;
   }
-  if (form.elements.id) form.elements.id.value = forn.id ?? "";
-  if (form.elements.nome) form.elements.nome.value = forn.nome ?? forn.razao_social ?? "";
-  if (form.elements.cnpj) form.elements.cnpj.value = forn.cnpj ?? "";
-  if (form.elements.email) form.elements.email.value = forn.email ?? "";
-  if (form.elements.telefone) form.elements.telefone.value = forn.telefone ?? "";
+
+  container.innerHTML = `
+    <h3>Editar Fornecedor</h3>
+    <form id="form-editar-fornecedor" class="form-grid">
+      <input type="hidden" name="id" value="${escapeHtml(forn.id)}" />
+      <label class="span-2">Razão social / Nome *
+        <input type="text" name="razao_social" value="${escapeHtml(forn.razao_social || forn.nome || "")}" required />
+      </label>
+      <label>Nome fantasia
+        <input type="text" name="nome_fantasia" value="${escapeHtml(forn.nome_fantasia || "")}" />
+      </label>
+      <label>CNPJ
+        <input type="text" name="cnpj" value="${escapeHtml(forn.cnpj || "")}" />
+      </label>
+      <label>E-mail
+        <input type="email" name="email" value="${escapeHtml(forn.email || "")}" />
+      </label>
+      <label>Telefone
+        <input type="text" name="telefone" value="${escapeHtml(forn.telefone || "")}" />
+      </label>
+      <button type="submit" class="btn-primary span-2">💾 Salvar alterações</button>
+    </form>
+    <div class="danger-zone">
+      <button type="button" class="btn-danger btn-excluir-forn" data-del-forn-id="${escapeHtml(forn.id)}">🗑️ Excluir fornecedor</button>
+    </div>
+  `;
 }
 
 function renderGestaoFornecedores() {
@@ -480,22 +601,23 @@ function renderGestaoFornecedores() {
   });
 
   if (!filtrados.length) {
-    listaEl.innerHTML = `<div class="card empty-state">Nenhum fornecedor cadastrado.</div>`;
+    listaEl.innerHTML = `<div class="mat-card"><div class="mat-card-meta">Nenhum fornecedor cadastrado.</div></div>`;
     return;
   }
 
   listaEl.innerHTML = filtrados
-    .map(
-      (f) => `
-    <div class="card item-card ${String(state.fornecedorSelecionado?.id) === String(f.id) ? "selected" : ""}" data-edit-forn-id="${escapeHtml(f.id)}">
-      <div class="card-top">
-        <strong>${escapeHtml(f.razao_social || f.nome || "Sem nome")}</strong>
-        <button type="button" class="btn-secondary btn-excluir-forn" data-del-forn-id="${escapeHtml(f.id)}">Excluir</button>
-      </div>
-      <div class="muted-text">${escapeHtml(f.cnpj || "Sem CNPJ")} · ${escapeHtml(f.email || "Sem e-mail")}</div>
-    </div>
-  `
-    )
+    .map((f) => {
+      const selected = String(state.fornecedorSelecionado?.id) === String(f.id) ? "selected" : "";
+      return `
+        <div class="mat-card ${selected}" data-edit-forn-id="${escapeHtml(f.id)}">
+          <div class="mat-card-top">
+            <span>${escapeHtml(f.razao_social || f.nome || "Sem nome")}</span>
+            <span class="price-tag">${escapeHtml(f.cnpj || "CNPJ —")}</span>
+          </div>
+          <div class="mat-card-meta">${escapeHtml(f.email || "Sem e-mail")} · ${escapeHtml(f.telefone || "Sem telefone")}</div>
+        </div>
+      `;
+    })
     .join("");
 }
 
@@ -503,21 +625,20 @@ function renderVinculos() {
   const tbody = $("#tabela-vinculos-tbody");
   if (!tbody) return;
   if (!state.vinculos.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Nenhum vínculo registado ainda.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" class="muted-text">Nenhum vínculo registado ainda.</td></tr>`;
     return;
   }
   tbody.innerHTML = state.vinculos
     .map(
       (v) => `
-    <tr>
-      <td>${escapeHtml(v.material_nome || `Material #${v.material_id}`)}</td>
-      <td>${escapeHtml(v.fornecedor_nome || `Fornecedor #${v.fornecedor_id}`)}</td>
-      <td>${escapeHtml(v.tipo_relacao || "-")}</td>
-      <td>${escapeHtml(v.fabricante_ofertado || "-")}</td>
-      <td>${escapeHtml(v.data_interacao || "-")}</td>
-      <td><button type="button" class="btn-secondary btn-excluir-vinc" data-del-vinc-id="${escapeHtml(v.id)}">✕</button></td>
-    </tr>
-  `
+      <tr>
+        <td>${escapeHtml(v.material_nome || `Material #${v.material_id}`)}</td>
+        <td>${escapeHtml(v.fornecedor_nome || `Fornecedor #${v.fornecedor_id}`)}</td>
+        <td>${escapeHtml(v.tipo_relacao || "-")}</td>
+        <td>${escapeHtml(v.fabricante_ofertado || "-")}</td>
+        <td>${escapeHtml(v.data_interacao || "-")}</td>
+      </tr>
+    `
     )
     .join("");
 }
@@ -539,16 +660,16 @@ function renderDraftCotacao() {
       const sub = Number(it.quantidade) * Number(it.valor_unitario);
       total += sub;
       return `
-      <tr>
-        <td>${escapeHtml(it.descricao)}</td>
-        <td>${escapeHtml(it.quantidade)}</td>
-        <td>${escapeHtml(it.unidade)}</td>
-        <td>${formatCurrency(it.valor_unitario)}</td>
-        <td>${formatCurrency(sub)}</td>
-        <td>${escapeHtml(it.prazo || "-")}</td>
-        <td><button type="button" class="btn-secondary btn-remover-draft" data-idx="${idx}">✕</button></td>
-      </tr>
-    `;
+        <tr>
+          <td>${escapeHtml(it.descricao)}</td>
+          <td>${escapeHtml(it.quantidade)}</td>
+          <td>${escapeHtml(it.unidade)}</td>
+          <td>${formatCurrency(it.valor_unitario)}</td>
+          <td>${formatCurrency(sub)}</td>
+          <td>${escapeHtml(it.prazo || "-")}</td>
+          <td><button type="button" class="btn-link-danger btn-remover-draft" data-idx="${idx}">Remover</button></td>
+        </tr>
+      `;
     })
     .join("");
 
@@ -556,37 +677,31 @@ function renderDraftCotacao() {
 }
 
 function renderDetalheCotacao(detalhe) {
-  const box = $("#cot-detalhe-panel");
+  const box = $("#detalhe-cotacao-container");
   if (!box) return;
   if (!detalhe || !detalhe.cotacao) {
-    box.classList.add("hidden");
-    box.innerHTML = "";
+    box.innerHTML = `<p class="muted-text">Selecione uma cotação na lista para ver os itens lançados.</p>`;
     return;
   }
 
   const cot = detalhe.cotacao;
   const itens = detalhe.itens || [];
-  box.classList.remove("hidden");
   box.innerHTML = `
-    <div class="card">
-      <div class="card-top">
-        <strong>${escapeHtml(cot.numero || cot.processo || `Cotação #${cot.id}`)} — ${escapeHtml(cot.fornecedor_nome || "Fornecedor não informado")}</strong>
-        <div>
-          <strong>${formatCurrency(cot.valor_total || 0)}</strong>
-          <button type="button" class="btn-secondary btn-excluir-cot" data-del-cot-id="${escapeHtml(cot.id)}">Excluir Cotação</button>
-        </div>
+    <div class="detail-header">
+      <div>
+        <span class="code-tag">${escapeHtml(cot.numero || cot.processo || `Cotação #${cot.id}`)}</span>
+        <h3>${escapeHtml(cot.fornecedor_nome || "Fornecedor não informado")}</h3>
       </div>
-      <div class="muted-text">Emissão: ${escapeHtml(cot.data_emissao || cot.data_cotacao || "-")} · Status: ${escapeHtml(cot.status || "-")}</div>
-      ${cot.observacoes ? `<p>${escapeHtml(cot.observacoes)}</p>` : ""}
-      <table class="data-table">
+      <strong>${formatCurrency(cot.valor_total || 0)}</strong>
+    </div>
+    <p class="muted-text" style="margin:0.4rem 0 0.8rem;">
+      Data: ${escapeHtml(cot.data_emissao || cot.data_cotacao || "-")} · Status: ${escapeHtml(cot.status || "Importada")}
+    </p>
+    ${cot.observacoes ? `<p style="margin-bottom:0.8rem;">${escapeHtml(cot.observacoes)}</p>` : ""}
+    <div class="table-container" style="max-height:280px;">
+      <table>
         <thead>
-          <tr>
-            <th>Descrição</th>
-            <th>Qtd</th>
-            <th>Un</th>
-            <th>V. Unit.</th>
-            <th>V. Total</th>
-          </tr>
+          <tr><th>Item</th><th>Qtd</th><th>Un</th><th>V. Unit.</th><th>Total</th></tr>
         </thead>
         <tbody>
           ${
@@ -604,10 +719,13 @@ function renderDetalheCotacao(detalhe) {
             `
                   )
                   .join("")
-              : `<tr><td colspan="5" class="muted-text">Sem itens registados.</td></tr>`
+              : `<tr><td colspan="5" class="muted-text">Sem itens lançados.</td></tr>`
           }
         </tbody>
       </table>
+    </div>
+    <div class="danger-zone">
+      <button type="button" class="btn-danger btn-excluir-cot" data-del-cot-id="${escapeHtml(cot.id)}">🗑️ Excluir cotação</button>
     </div>
   `;
 }
@@ -623,71 +741,79 @@ function renderHistoricoCotacoes() {
   });
 
   if (!filtradas.length) {
-    lista.innerHTML = `<div class="card empty-state">Nenhuma cotação encontrada.</div>`;
+    lista.innerHTML = `<div class="mat-card"><div class="mat-card-meta">Nenhuma cotação encontrada.</div></div>`;
     return;
   }
 
   lista.innerHTML = filtradas
-    .map(
-      (c) => `
-    <div class="card item-card ${String(state.cotacaoSelecionada?.id) === String(c.id) ? "selected" : ""}" data-cot-id="${escapeHtml(c.id)}">
-      <div class="card-top">
-        <strong>${escapeHtml(c.numero || c.processo || `Cotação #${c.id}`)}</strong>
-        <div>
-          <strong>${formatCurrency(c.valor_total || 0)}</strong>
-          <button type="button" class="btn-secondary btn-excluir-cot" data-del-cot-id="${escapeHtml(c.id)}">Excluir</button>
+    .map((c) => {
+      const selected = String(state.cotacaoSelecionada?.id) === String(c.id) ? "selected" : "";
+      return `
+        <div class="mat-card ${selected}" data-cot-id="${escapeHtml(c.id)}">
+          <div class="mat-card-top">
+            <span><span class="code-tag">${escapeHtml(c.numero || c.processo || `Cotação #${c.id}`)}</span> · ${escapeHtml(c.fornecedor_nome || "Fornecedor não informado")}</span>
+            <span class="price-tag">${formatCurrency(c.valor_total || 0)}</span>
+          </div>
+          <div class="mat-card-meta">${escapeHtml(c.data_emissao || c.data_cotacao || "-")} · ${escapeHtml(c.status || "Importada")}</div>
         </div>
-      </div>
-      <div class="muted-text">${escapeHtml(c.fornecedor_nome || "Fornecedor não informado")} · ${escapeHtml(c.data_emissao || c.data_cotacao || "-")}</div>
-    </div>
-  `
-    )
+      `;
+    })
     .join("");
 }
 
-function renderComparativo() {
-  const tbody = $("#tabela-comparativo-tbody");
-  if (!tbody) return;
-  if (!state.comparativoItens.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum item encontrado para comparação.</td></tr>`;
-    return;
+async function lerArquivoCotacaoTabela(file, nomeAba) {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".csv") || lower.endsWith(".txt")) {
+    const txt = await file.text();
+    const linhas = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (linhas.length < 2) return [];
+    const sep = linhas[0].includes(";") ? ";" : ",";
+    const headers = linhas[0].split(sep).map((h) => h.trim().toLowerCase());
+    return linhas
+      .slice(1)
+      .map((ln) => {
+        const cols = ln.split(sep).map((c) => c.trim());
+        const obj = {};
+        headers.forEach((h, i) => {
+          obj[h] = cols[i] ?? "";
+        });
+        const descricao = String(obj.descricao || obj.descrição || obj.material || obj.item || obj.nome || "").trim();
+        const quantidade = parseNumberBR(obj.quantidade || obj.qtd || 1) || 1;
+        const unidade = String(obj.unidade || obj.un || obj.unid || "UN").trim() || "UN";
+        const valor_unitario = parseNumberBR(obj.valor_unitario || obj.preco_unitario || obj.preço_unitario || obj.unit || obj.valor || 0);
+        const valor_total = parseNumberBR(obj.valor_total || obj.total || 0) || Number((quantidade * valor_unitario).toFixed(4));
+        return { descricao, quantidade, unidade, valor_unitario, preco_unitario: valor_unitario, valor_total };
+      })
+      .filter((x) => x.descricao);
   }
 
-  tbody.innerHTML = state.comparativoItens
-    .map(
-      (it) => `
-    <tr>
-      <td>${escapeHtml(it.descricao || "-")}</td>
-      <td>${escapeHtml(it.fornecedor_nome || "-")}</td>
-      <td>${escapeHtml(it.cotacao_numero || `#${it.cotacao_id}`)}</td>
-      <td>${escapeHtml(it.quantidade ?? 1)} ${escapeHtml(it.unidade || "UN")}</td>
-      <td><strong>${formatCurrency(it.valor_unitario ?? it.preco_unitario ?? 0)}</strong></td>
-      <td>${formatCurrency(it.valor_total || 0)}</td>
-      <td>${escapeHtml(it.data_emissao || "-")}</td>
-    </tr>
-  `
-    )
-    .join("");
-}
-
-async function carregarComparativo() {
-  const matId = ($("#comp-mat-select")?.value || "").trim();
-  const q = ($("#comp-busca")?.value || "").trim();
-  const params = new URLSearchParams();
-  if (matId) params.set("material_id", matId);
-  if (q) params.set("q", q);
-  const queryStr = params.toString() ? `?${params.toString()}` : "";
-
-  try {
-    const res = await apiRequest(`/comparativo${queryStr}`);
-    state.comparativoItens = Array.isArray(res) ? res : [];
-    renderComparativo();
-  } catch (err) {
-    showToast(`Erro ao carregar comparativo: ${err.message}`, "error");
+  if (typeof XLSX === "undefined") {
+    throw new Error("Biblioteca XLSX não carregada para ler planilha.");
   }
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: "array" });
+  const sheetName = nomeAba && wb.SheetNames.includes(nomeAba) ? nomeAba : wb.SheetNames[0];
+  const ws = wb.Sheets[sheetName];
+  const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  return rows
+    .map((r) => {
+      const descricao = String(
+        r.descricao || r.Descrição || r.DESCRICAO || r.material || r.Material || r.item || r.Item || r.nome || ""
+      ).trim();
+      const quantidade = parseNumberBR(r.quantidade || r.Quantidade || r.qtd || r.QTD || 1) || 1;
+      const unidade = String(r.unidade || r.Unidade || r.UN || r.un || "UN").trim() || "UN";
+      const valor_unitario = parseNumberBR(
+        r.valor_unitario || r.preco_unitario || r.Preço || r.Preco || r.valor_unit || r.unitario || 0
+      );
+      const valor_total =
+        parseNumberBR(r.valor_total || r.total || r.Total || r.subtotal || 0) ||
+        Number((quantidade * valor_unitario).toFixed(4));
+      return { descricao, quantidade, unidade, valor_unitario, preco_unitario: valor_unitario, valor_total };
+    })
+    .filter((x) => x.descricao);
 }
 
-async function lerXlsxParaItens(file, nomeAba) {
+async function lerXlsxBaseItens(file, nomeAba) {
   if (typeof XLSX === "undefined") {
     throw new Error("Biblioteca XLSX não carregada na página.");
   }
@@ -716,8 +842,62 @@ async function lerXlsxParaItens(file, nomeAba) {
     .filter((x) => x.nome);
 }
 
+async function processarPreviewPdf(file) {
+  setFeedback("#import-cot-feedback", `Lendo PDF "${escapeHtml(file.name)}"...`, "info", true);
+  const fd = new FormData();
+  fd.append("file", file);
+  const res = await apiRequest("/cotacoes/pdf/preview", { method: "POST", body: fd });
+  state.pdfPreview = res;
+
+  const panel = $("#pdf-preview-panel");
+  if (panel) {
+    panel.classList.remove("hidden");
+    if ($("#pdf-preview-summary")) {
+      $("#pdf-preview-summary").textContent = `${res.itens?.length || 0} item(ns) extraído(s) via ${res.metodo_extracao || "pdf"}`;
+    }
+    if ($("#pdf-preview-meta")) {
+      $("#pdf-preview-meta").innerHTML = `
+        <span>Arquivo: <strong>${escapeHtml(res.nome_arquivo || file.name)}</strong></span>
+        <span>Fornecedor detectado: <strong>${escapeHtml(res.cabecalho?.fornecedor || "Não informado")}</strong></span>
+        <span>Nº/Processo: <strong>${escapeHtml(res.cabecalho?.numero || "Não informado")}</strong></span>
+        <span>Total estimado: <strong>${formatCurrency(res.valor_total_estimado || 0)}</strong></span>
+      `;
+    }
+    if ($("#pdf-preview-rows")) {
+      $("#pdf-preview-rows").innerHTML = (res.itens || [])
+        .map(
+          (it, idx) => `
+          <tr data-pdf-idx="${idx}">
+            <td><input type="text" data-field="tag" value="${escapeHtml(it.tag || "")}" /></td>
+            <td><textarea data-field="descricao">${escapeHtml(it.descricao || "")}</textarea></td>
+            <td><input type="number" step="0.01" data-field="quantidade" value="${escapeHtml(it.quantidade ?? 1)}" /></td>
+            <td><input type="text" data-field="unidade" value="${escapeHtml(it.unidade || "UN")}" /></td>
+            <td><input type="number" step="0.01" class="price" data-field="valor_unitario" value="${escapeHtml(it.valor_unitario ?? 0)}" /></td>
+            <td><input type="text" data-field="prazo_entrega" value="${escapeHtml(it.prazo_entrega || "")}" /></td>
+            <td><input type="text" data-field="fabricante" value="${escapeHtml(it.fabricante || "")}" /></td>
+            <td>${escapeHtml([it.dn ? `DN ${it.dn}` : "", it.de ? `DE ${it.de}` : "", it.pn ? `PN ${it.pn}` : ""].filter(Boolean).join(" · ") || "—")}</td>
+            <td>1</td>
+            <td><span class="pdf-confidence ${it.alerta ? "baixo" : "alto"}">${it.alerta ? "Revisar" : "OK"}</span></td>
+            <td><input type="checkbox" class="pdf-include" ${it.alerta ? "" : "checked"} /></td>
+          </tr>
+        `
+        )
+        .join("");
+    }
+    if ($("#pdf-preview-warnings")) {
+      $("#pdf-preview-warnings").textContent = res.duplicada_mensagem || "";
+    }
+  }
+
+  setFeedback(
+    "#import-cot-feedback",
+    `Pré-leitura concluída: <strong>${res.itens?.length || 0}</strong> item(ns) encontrados. Confira abaixo antes de importar.`,
+    "success"
+  );
+}
+
 function bindNavegacao() {
-  document.addEventListener("click", async (e) => {
+  document.addEventListener("click", (e) => {
     const navBtn = e.target.closest(".nav-btn[data-view]");
     if (navBtn) {
       const viewName = navBtn.dataset.view;
@@ -730,10 +910,6 @@ function bindNavegacao() {
 
       if (!$(`#view-${viewName}`) && $("#placeholder-titulo")) {
         $("#placeholder-titulo").textContent = navBtn.textContent.trim();
-      }
-
-      if (viewName === "comparativo") {
-        await carregarComparativo();
       }
       return;
     }
@@ -782,17 +958,17 @@ function bindNavegacao() {
     if (delMatBtn) {
       e.stopPropagation();
       const id = delMatBtn.dataset.delMatId;
-      try {
-        await apiRequest(`/materiais/${id}`, { method: "DELETE" });
-        if (String(state.materialSelecionado?.id) === String(id)) {
-          preencherFormularioEdicaoMaterial(null);
-          renderDetalheMaterial(null);
-        }
-        await carregarTudo();
-        showToast("Material excluído.", "success");
-      } catch (err) {
-        showToast(`Erro ao excluir material: ${err.message}`, "error");
-      }
+      apiRequest(`/materiais/${id}`, { method: "DELETE" })
+        .then(async () => {
+          if (String(state.materialSelecionado?.id) === String(id)) {
+            state.materialSelecionado = null;
+            renderDetalheMaterial(null);
+            renderFormEdicaoMaterial(null);
+          }
+          await carregarTudo();
+          showToast("Material excluído.", "success");
+        })
+        .catch((err) => showToast(`Erro ao excluir material: ${err.message}`, "error"));
       return;
     }
 
@@ -800,8 +976,9 @@ function bindNavegacao() {
     if (editMatCard) {
       const id = String(editMatCard.dataset.editMatId);
       const found = state.materiais.find((m) => String(m.id) === id) || null;
-      preencherFormularioEdicaoMaterial(found);
+      state.materialSelecionado = found;
       renderGestaoMateriais();
+      renderFormEdicaoMaterial(found);
       return;
     }
 
@@ -809,16 +986,16 @@ function bindNavegacao() {
     if (delFornBtn) {
       e.stopPropagation();
       const id = delFornBtn.dataset.delFornId;
-      try {
-        await apiRequest(`/fornecedores/${id}`, { method: "DELETE" });
-        if (String(state.fornecedorSelecionado?.id) === String(id)) {
-          preencherFormularioEdicaoFornecedor(null);
-        }
-        await carregarTudo();
-        showToast("Fornecedor excluído.", "success");
-      } catch (err) {
-        showToast(`Erro ao excluir fornecedor: ${err.message}`, "error");
-      }
+      apiRequest(`/fornecedores/${id}`, { method: "DELETE" })
+        .then(async () => {
+          if (String(state.fornecedorSelecionado?.id) === String(id)) {
+            state.fornecedorSelecionado = null;
+            renderFormEdicaoFornecedor(null);
+          }
+          await carregarTudo();
+          showToast("Fornecedor excluído.", "success");
+        })
+        .catch((err) => showToast(`Erro ao excluir fornecedor: ${err.message}`, "error"));
       return;
     }
 
@@ -826,21 +1003,9 @@ function bindNavegacao() {
     if (editFornCard) {
       const id = String(editFornCard.dataset.editFornId);
       const found = state.fornecedores.find((f) => String(f.id) === id) || null;
-      preencherFormularioEdicaoFornecedor(found);
+      state.fornecedorSelecionado = found;
       renderGestaoFornecedores();
-      return;
-    }
-
-    const delVincBtn = e.target.closest(".btn-excluir-vinc[data-del-vinc-id]");
-    if (delVincBtn) {
-      const id = delVincBtn.dataset.delVincId;
-      try {
-        await apiRequest(`/vinculos/${id}`, { method: "DELETE" });
-        await carregarTudo();
-        showToast("Vínculo removido.", "success");
-      } catch (err) {
-        showToast(`Erro ao remover vínculo: ${err.message}`, "error");
-      }
+      renderFormEdicaoFornecedor(found);
       return;
     }
 
@@ -848,31 +1013,29 @@ function bindNavegacao() {
     if (delCotBtn) {
       e.stopPropagation();
       const id = delCotBtn.dataset.delCotId;
-      try {
-        await apiRequest(`/cotacoes/${id}`, { method: "DELETE" });
-        if (String(state.cotacaoSelecionada?.id) === String(id)) {
-          state.cotacaoSelecionada = null;
-          renderDetalheCotacao(null);
-        }
-        await carregarTudo();
-        showToast("Cotação excluída.", "success");
-      } catch (err) {
-        showToast(`Erro ao excluir cotação: ${err.message}`, "error");
-      }
+      apiRequest(`/cotacoes/${id}`, { method: "DELETE" })
+        .then(async () => {
+          if (String(state.cotacaoSelecionada?.id) === String(id)) {
+            state.cotacaoSelecionada = null;
+            renderDetalheCotacao(null);
+          }
+          await carregarTudo();
+          showToast("Cotação excluída.", "success");
+        })
+        .catch((err) => showToast(`Erro ao excluir cotação: ${err.message}`, "error"));
       return;
     }
 
     const cotCard = e.target.closest("[data-cot-id]");
     if (cotCard) {
       const id = String(cotCard.dataset.cotId);
-      try {
-        const detalhe = await apiRequest(`/cotacoes/${id}`);
-        state.cotacaoSelecionada = detalhe.cotacao || null;
-        renderHistoricoCotacoes();
-        renderDetalheCotacao(detalhe);
-      } catch (err) {
-        showToast(`Erro ao abrir cotação: ${err.message}`, "error");
-      }
+      apiRequest(`/cotacoes/${id}`)
+        .then((detalhe) => {
+          state.cotacaoSelecionada = detalhe.cotacao || null;
+          renderHistoricoCotacoes();
+          renderDetalheCotacao(detalhe);
+        })
+        .catch((err) => showToast(`Erro ao abrir cotação: ${err.message}`, "error"));
       return;
     }
 
@@ -942,14 +1105,10 @@ function bindAcoes() {
   $("#busca-gestao-forn")?.addEventListener("input", renderGestaoFornecedores);
   $("#busca-cotacoes")?.addEventListener("input", renderHistoricoCotacoes);
   $("#btn-atualizar-cotacoes")?.addEventListener("click", carregarTudo);
-  $("#comp-mat-select")?.addEventListener("change", carregarComparativo);
-  $("#comp-busca")?.addEventListener("input", carregarComparativo);
-  $("#btn-atualizar-comparativo")?.addEventListener("click", carregarComparativo);
 
   $("#form-novo-material")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const data = Object.fromEntries(fd.entries());
+    const data = Object.fromEntries(new FormData(e.target).entries());
     const nome = (data.descricao || data.nome || "").trim();
     if (!nome) {
       showToast("Informe a descrição do material.", "error");
@@ -963,29 +1122,29 @@ function bindAcoes() {
         .join(" | ") ||
       null;
 
-    const payload = {
-      codigo: (data.codigo || "").trim() || null,
-      nome,
-      descricao: nome,
-      unidade: (data.unidade || "UN").trim() || "UN",
-      categoria: (data.categoria || "").trim() || null,
-      grupo_tecnico: (data.grupo_tecnico || data.categoria || "").trim() || null,
-      especificacao: especMontada,
-      dn: (data.dn || "").trim() || null,
-      pn: (data.pn || "").trim() || null,
-      de: (data.de || "").trim() || null,
-      fabricante: (data.fabricante || "").trim() || null,
-      modelo: (data.modelo || "").trim() || null,
-      material_fabricacao: (data.material_fabricacao || "").trim() || null,
-      tipo_conexao: (data.tipo_conexao || "").trim() || null,
-      acionamento: (data.acionamento || "").trim() || null,
-      aplicacao: (data.aplicacao || "").trim() || null,
-      descricao_tecnica: (data.descricao_tecnica || "").trim() || null,
-      status: (data.status || "Em revisão").trim() || "Em revisão"
-    };
-
     try {
-      await apiRequest("/materiais", { method: "POST", body: JSON.stringify(payload) });
+      await apiRequest("/materiais", {
+        method: "POST",
+        body: JSON.stringify({
+          codigo: (data.codigo || "").trim() || null,
+          nome,
+          descricao: nome,
+          unidade: "UN",
+          categoria: (data.categoria || "").trim() || null,
+          grupo_tecnico: (data.categoria || "").trim() || null,
+          especificacao: especMontada,
+          dn: (data.dn || "").trim() || null,
+          pn: (data.pn || "").trim() || null,
+          fabricante: (data.fabricante || "").trim() || null,
+          modelo: (data.modelo || "").trim() || null,
+          material_fabricacao: (data.material_fabricacao || "").trim() || null,
+          tipo_conexao: (data.tipo_conexao || "").trim() || null,
+          acionamento: (data.acionamento || "").trim() || null,
+          aplicacao: (data.aplicacao || "").trim() || null,
+          descricao_tecnica: (data.descricao_tecnica || "").trim() || null,
+          status: (data.status || "Em revisão").trim() || "Em revisão"
+        })
+      });
       e.target.reset();
       popularSelectsEstaticos();
       await carregarTudo();
@@ -995,48 +1154,73 @@ function bindAcoes() {
     }
   });
 
-  $("#form-editar-material")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const data = Object.fromEntries(fd.entries());
-    const id = data.id || state.materialSelecionado?.id;
-    const nome = (data.nome || data.descricao || "").trim();
-    if (!id) {
-      showToast("Selecione um material na lista para editar.", "error");
-      return;
-    }
-    if (!nome) {
-      showToast("Informe o nome/descrição do material.", "error");
-      return;
+  document.addEventListener("submit", async (e) => {
+    if (e.target.id === "form-editar-material") {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      const id = data.id || state.materialSelecionado?.id;
+      const nome = (data.nome || data.descricao || "").trim();
+      if (!id || !nome) {
+        showToast("Informe a descrição do material para salvar.", "error");
+        return;
+      }
+
+      try {
+        await apiRequest(`/materiais/${id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            codigo: (data.codigo || "").trim() || null,
+            nome,
+            descricao: nome,
+            unidade: (data.unidade || "UN").trim() || "UN",
+            categoria: (data.grupo_tecnico || "").trim() || null,
+            grupo_tecnico: (data.grupo_tecnico || "").trim() || null,
+            especificacao: (data.especificacao || "").trim() || null,
+            status: (data.status || "Em revisão").trim() || "Em revisão"
+          })
+        });
+        await carregarTudo();
+        showToast("Material atualizado com sucesso!", "success");
+      } catch (err) {
+        showToast(`Erro ao atualizar material: ${err.message}`, "error");
+      }
     }
 
-    try {
-      await apiRequest(`/materiais/${id}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          codigo: (data.codigo || "").trim() || null,
-          nome,
-          descricao: nome,
-          unidade: (data.unidade || "UN").trim() || "UN",
-          categoria: (data.categoria || data.grupo_tecnico || "").trim() || null,
-          grupo_tecnico: (data.grupo_tecnico || data.categoria || "").trim() || null,
-          especificacao: (data.especificacao || "").trim() || null
-        })
-      });
-      await carregarTudo();
-      showToast("Material atualizado com sucesso!", "success");
-    } catch (err) {
-      showToast(`Erro ao atualizar material: ${err.message}`, "error");
+    if (e.target.id === "form-editar-fornecedor") {
+      e.preventDefault();
+      const data = Object.fromEntries(new FormData(e.target).entries());
+      const id = data.id || state.fornecedorSelecionado?.id;
+      const razao = (data.razao_social || data.nome || "").trim();
+      if (!id || !razao) {
+        showToast("Informe a razão social do fornecedor.", "error");
+        return;
+      }
+
+      try {
+        await apiRequest(`/fornecedores/${id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            nome: razao,
+            razao_social: razao,
+            nome_fantasia: (data.nome_fantasia || "").trim() || null,
+            cnpj: (data.cnpj || "").trim() || null,
+            email: (data.email || "").trim() || null,
+            telefone: (data.telefone || "").trim() || null
+          })
+        });
+        await carregarTudo();
+        showToast("Fornecedor atualizado com sucesso!", "success");
+      } catch (err) {
+        showToast(`Erro ao atualizar fornecedor: ${err.message}`, "error");
+      }
     }
   });
 
   $("#form-import-base")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fileInput = $("#arq-base-itens");
-    const file = fileInput?.files?.[0];
+    const file = $("#arq-base-itens")?.files?.[0];
     if (!file) {
-      setFeedback("#import-base-feedback", "Selecione um ficheiro .xlsx antes de importar.", "error");
-      showToast("Erro ao importar arquivo.", "error");
+      setFeedback("#import-base-feedback", "Selecione um arquivo .xlsx antes de importar.", "error");
       return;
     }
 
@@ -1044,20 +1228,16 @@ function bindAcoes() {
     const atualizarExistentes = Boolean($("#sobrescrever-base")?.checked);
 
     try {
-      setFeedback("#import-base-feedback", "A ler planilha e a enviar itens...", "info");
-      const itens = await lerXlsxParaItens(file, nomeAba);
+      setFeedback("#import-base-feedback", "A ler planilha e enviar itens...", "info", true);
+      const itens = await lerXlsxBaseItens(file, nomeAba);
       if (!itens.length) {
         setFeedback("#import-base-feedback", `Nenhum item válido encontrado na aba "${escapeHtml(nomeAba)}".`, "error");
-        showToast("Erro ao importar arquivo.", "error");
         return;
       }
 
       const res = await apiRequest("/gestao/materiais/importar-base-json", {
         method: "POST",
-        body: JSON.stringify({
-          itens,
-          atualizar_existentes: atualizarExistentes
-        })
+        body: JSON.stringify({ itens, atualizar_existentes: atualizarExistentes })
       });
 
       setFeedback(
@@ -1069,34 +1249,34 @@ function bindAcoes() {
       showToast("Base de itens importada com sucesso!", "success");
     } catch (err) {
       setFeedback("#import-base-feedback", `Erro: ${escapeHtml(err.message)}`, "error");
-      showToast("Erro ao importar arquivo.", "error");
+      showToast(`Erro ao importar base: ${err.message}`, "error");
     }
   });
 
   $("#form-novo-fornecedor")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const data = Object.fromEntries(fd.entries());
-    const razaoSocial = (data.razao_social || data.nome_fantasia || data.nome || "").trim();
+    const data = Object.fromEntries(new FormData(e.target).entries());
+    const razaoSocial = (data.razao_social || data.nome_fantasia || "").trim();
     if (!razaoSocial) {
-      showToast("Informe a razão social ou nome do fornecedor.", "error");
+      showToast("Informe a razão social do fornecedor.", "error");
       return;
     }
 
-    const payload = {
-      nome: (data.nome || razaoSocial).trim(),
-      razao_social: razaoSocial,
-      nome_fantasia: (data.nome_fantasia || "").trim() || null,
-      cnpj: (data.cnpj || "").trim() || null,
-      contato: (data.contato || "").trim() || null,
-      email: (data.email || "").trim() || null,
-      telefone: (data.telefone || "").trim() || null,
-      site: (data.site || "").trim() || null,
-      observacoes: (data.observacoes || "").trim() || null
-    };
-
     try {
-      await apiRequest("/fornecedores", { method: "POST", body: JSON.stringify(payload) });
+      await apiRequest("/fornecedores", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: razaoSocial,
+          razao_social: razaoSocial,
+          nome_fantasia: (data.nome_fantasia || "").trim() || null,
+          cnpj: (data.cnpj || "").trim() || null,
+          contato: (data.contato || "").trim() || null,
+          email: (data.email || "").trim() || null,
+          telefone: (data.telefone || "").trim() || null,
+          site: (data.site || "").trim() || null,
+          observacoes: (data.observacoes || "").trim() || null
+        })
+      });
       e.target.reset();
       await carregarTudo();
       showToast("Fornecedor salvo com sucesso!", "success");
@@ -1105,43 +1285,9 @@ function bindAcoes() {
     }
   });
 
-  $("#form-editar-fornecedor")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const data = Object.fromEntries(fd.entries());
-    const id = data.id || state.fornecedorSelecionado?.id;
-    const nome = (data.nome || data.razao_social || "").trim();
-    if (!id) {
-      showToast("Selecione um fornecedor na lista para editar.", "error");
-      return;
-    }
-    if (!nome) {
-      showToast("Informe o nome do fornecedor.", "error");
-      return;
-    }
-
-    try {
-      await apiRequest(`/fornecedores/${id}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          nome,
-          razao_social: nome,
-          cnpj: (data.cnpj || "").trim() || null,
-          email: (data.email || "").trim() || null,
-          telefone: (data.telefone || "").trim() || null
-        })
-      });
-      await carregarTudo();
-      showToast("Fornecedor atualizado com sucesso!", "success");
-    } catch (err) {
-      showToast(`Erro ao atualizar fornecedor: ${err.message}`, "error");
-    }
-  });
-
   $("#form-novo-vinculo")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.target);
-    const data = Object.fromEntries(fd.entries());
+    const data = Object.fromEntries(new FormData(e.target).entries());
     if (!data.material_id || !data.fornecedor_id) {
       showToast("Selecione um material e um fornecedor.", "error");
       return;
@@ -1215,20 +1361,6 @@ function bindAcoes() {
       return;
     }
 
-    const itensNormalizados = state.cotacaoDraftItens.map((it) => {
-      const qtd = Number(it.quantidade) || 1;
-      const vUnit = Number(it.valor_unitario) || 0;
-      const vTotal = Number(it.valor_total) || Number((qtd * vUnit).toFixed(4));
-      return {
-        ...it,
-        fornecedor_id: fornSelVal ? Number(fornSelVal) : null,
-        quantidade: qtd,
-        valor_unitario: vUnit,
-        preco_unitario: vUnit,
-        valor_total: vTotal
-      };
-    });
-
     try {
       await apiRequest("/cotacoes/importar-json", {
         method: "POST",
@@ -1242,7 +1374,10 @@ function bindAcoes() {
             observacoes
           },
           permitir_duplicado: true,
-          itens: itensNormalizados
+          itens: state.cotacaoDraftItens.map((it) => ({
+            ...it,
+            fornecedor_id: fornSelVal ? Number(fornSelVal) : null
+          }))
         })
       });
 
@@ -1261,39 +1396,87 @@ function bindAcoes() {
 
   $("#arq-cotacao")?.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
-    if (!file || !file.name.toLowerCase().endsWith(".pdf")) return;
-    try {
-      const fd = new FormData();
-      fd.append("file", file);
-      const res = await apiRequest("/cotacoes/pdf/preview", { method: "POST", body: fd });
-      state.pdfPreview = res;
-      const panel = $("#pdf-preview-panel");
-      if (panel) {
-        panel.classList.remove("hidden");
-        $("#pdf-preview-summary").textContent = `${res.itens?.length || 0} item(ns) extraído(s) (${res.metodo_extracao || "pdf"})`;
-        $("#pdf-preview-rows").innerHTML = (res.itens || [])
-          .map(
-            (it) => `
-          <tr>
-            <td>${escapeHtml(it.tag || "-")}</td>
-            <td>${escapeHtml(it.descricao || "-")}</td>
-            <td>${escapeHtml(it.quantidade ?? 1)}</td>
-            <td>${escapeHtml(it.unidade || "UN")}</td>
-            <td>${formatCurrency(it.valor_unitario || 0)}</td>
-            <td>-</td>
-            <td>${escapeHtml(it.tag || "-")}</td>
-            <td>${escapeHtml([it.dn ? `DN ${it.dn}` : "", it.pn ? `PN ${it.pn}` : "", it.fabricante || ""].filter(Boolean).join(" · ") || "-")}</td>
-            <td>1</td>
-            <td>OK</td>
-            <td><input type="checkbox" checked /></td>
-          </tr>
-        `
-          )
-          .join("");
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith(".pdf")) {
+      try {
+        await processarPreviewPdf(file);
+      } catch (err) {
+        setFeedback("#import-cot-feedback", `Erro ao ler PDF: ${escapeHtml(err.message)}`, "error");
+        showToast(`Erro ao ler PDF: ${err.message}`, "error");
       }
-      showToast("Pré-leitura do PDF carregada.", "success");
+    }
+  });
+
+  $("#form-import-cotacao")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = $("#arq-cotacao")?.files?.[0];
+    if (!file) {
+      setFeedback("#import-cot-feedback", "Selecione um arquivo PDF, XLSX ou CSV antes de continuar.", "error");
+      return;
+    }
+
+    if (file.name.toLowerCase().endsWith(".pdf")) {
+      try {
+        await processarPreviewPdf(file);
+      } catch (err) {
+        setFeedback("#import-cot-feedback", `Erro ao ler PDF: ${escapeHtml(err.message)}`, "error");
+        showToast(`Erro ao ler PDF: ${err.message}`, "error");
+      }
+      return;
+    }
+
+    const nomeAba = ($("#nome-aba-cotacao")?.value || "").trim();
+    const processo = ($("#proc-import-cotacao")?.value || "").trim();
+    const data_emissao = ($("#data-import-cotacao")?.value || "").trim();
+    const fornecedor = ($("#forn-padrao-cotacao")?.value || "").trim() || "Fornecedor Planilha";
+    const criarFaltantes = Boolean($("#criar-mat-faltantes")?.checked);
+
+    try {
+      setFeedback("#import-cot-feedback", "A ler arquivo e importar itens...", "info", true);
+      const itensRaw = await lerArquivoCotacaoTabela(file, nomeAba);
+      if (!itensRaw.length) {
+        setFeedback("#import-cot-feedback", "Nenhum item válido encontrado no arquivo.", "error");
+        return;
+      }
+
+      const itensPayload = itensRaw.map((it) => {
+        const match = state.materiais.find(
+          (m) => (m.nome || m.descricao || "").trim().toLowerCase() === it.descricao.trim().toLowerCase()
+        );
+        return {
+          ...it,
+          material_id: match ? Number(match.id) : null,
+          criar_novo_material: !match && criarFaltantes
+        };
+      });
+
+      const res = await apiRequest("/cotacoes/importar-json", {
+        method: "POST",
+        body: JSON.stringify({
+          cabecalho: {
+            numero: processo,
+            processo,
+            fornecedor,
+            data_emissao,
+            data_cotacao: data_emissao,
+            observacoes: `Importado de ${file.name}`
+          },
+          nome_arquivo: file.name,
+          permitir_duplicado: true,
+          itens: itensPayload
+        })
+      });
+
+      setFeedback(
+        "#import-cot-feedback",
+        `Cotação importada com sucesso! <strong>${res.itens_importados ?? itensPayload.length}</strong> item(ns) · Total: <strong>${formatCurrency(res.valor_total || 0)}</strong>.`,
+        "success"
+      );
+      await carregarTudo();
+      showToast("Cotação importada com sucesso!", "success");
     } catch (err) {
-      showToast(`Erro na pré-leitura do PDF: ${err.message}`, "error");
+      setFeedback("#import-cot-feedback", `Erro ao importar: ${escapeHtml(err.message)}`, "error");
+      showToast(`Erro ao importar: ${err.message}`, "error");
     }
   });
 
@@ -1304,30 +1487,85 @@ function bindAcoes() {
 
   $("#btn-confirmar-preview")?.addEventListener("click", async () => {
     if (!state.pdfPreview) return;
+    const rows = $$("#pdf-preview-rows tr");
+    const criarFaltantes = Boolean($("#criar-mat-faltantes")?.checked);
+    const itensSelecionados = [];
+
+    rows.forEach((tr, idx) => {
+      const incluir = tr.querySelector(".pdf-include")?.checked;
+      if (!incluir) return;
+      const baseItem = (state.pdfPreview.itens || [])[idx] || {};
+      const tag = (tr.querySelector('[data-field="tag"]')?.value || baseItem.tag || "").trim();
+      const descricao = (tr.querySelector('[data-field="descricao"]')?.value || baseItem.descricao || "").trim();
+      const quantidade = parseNumberBR(tr.querySelector('[data-field="quantidade"]')?.value ?? baseItem.quantidade ?? 1) || 1;
+      const unidade = (tr.querySelector('[data-field="unidade"]')?.value || baseItem.unidade || "UN").trim() || "UN";
+      const valor_unitario = parseNumberBR(tr.querySelector('[data-field="valor_unitario"]')?.value ?? baseItem.valor_unitario ?? 0);
+      const prazo_entrega = (tr.querySelector('[data-field="prazo_entrega"]')?.value || "").trim() || null;
+      const fabricante = (tr.querySelector('[data-field="fabricante"]')?.value || baseItem.fabricante || "").trim() || null;
+
+      if (!descricao) return;
+      const valor_total = Number((quantidade * valor_unitario).toFixed(4));
+      const match = state.materiais.find(
+        (m) => (m.nome || m.descricao || "").trim().toLowerCase() === descricao.toLowerCase()
+      );
+
+      itensSelecionados.push({
+        ...baseItem,
+        tag: tag || null,
+        descricao,
+        quantidade,
+        unidade,
+        valor_unitario,
+        preco_unitario: valor_unitario,
+        valor_total: valor_total > 0 ? valor_total : Number(baseItem.valor_total || 0),
+        prazo_entrega,
+        fabricante,
+        material_id: match ? Number(match.id) : baseItem.material_id || null,
+        criar_novo_material: !match && !baseItem.material_id && criarFaltantes
+      });
+    });
+
+    if (!itensSelecionados.length) {
+      showToast("Marque ao menos um item com descrição para importar.", "error");
+      return;
+    }
+
     try {
-      await apiRequest("/cotacoes/importar-json", {
+      const numero = ($("#proc-import-cotacao")?.value || state.pdfPreview.cabecalho?.numero || "").trim();
+      const data_emissao = ($("#data-import-cotacao")?.value || state.pdfPreview.cabecalho?.data_emissao || "").trim();
+      const fornecedor =
+        ($("#forn-padrao-cotacao")?.value || state.pdfPreview.cabecalho?.fornecedor || "Fornecedor PDF").trim();
+
+      const res = await apiRequest("/cotacoes/importar-json", {
         method: "POST",
         body: JSON.stringify({
           cabecalho: {
-            numero: ($("#proc-import-cotacao")?.value || state.pdfPreview.cabecalho?.numero || "").trim(),
-            processo: ($("#proc-import-cotacao")?.value || state.pdfPreview.cabecalho?.numero || "").trim(),
-            fornecedor: ($("#forn-padrao-cotacao")?.value || state.pdfPreview.cabecalho?.fornecedor || "Fornecedor PDF").trim(),
-            data_emissao: ($("#data-import-cotacao")?.value || state.pdfPreview.cabecalho?.data_emissao || "").trim(),
-            data_cotacao: ($("#data-import-cotacao")?.value || state.pdfPreview.cabecalho?.data_emissao || "").trim(),
-            observacoes: `Importado via conferência PDF: ${state.pdfPreview.nome_arquivo || ""}`
+            numero,
+            processo: numero,
+            fornecedor,
+            data_emissao,
+            data_cotacao: data_emissao,
+            observacoes: `PDF conferido: ${state.pdfPreview.nome_arquivo || ""}`
           },
           hash_arquivo: state.pdfPreview.hash_arquivo || null,
           nome_arquivo: state.pdfPreview.nome_arquivo || null,
           permitir_duplicado: true,
-          itens: state.pdfPreview.itens || []
+          itens: itensSelecionados
         })
       });
+
       state.pdfPreview = null;
       $("#pdf-preview-panel")?.classList.add("hidden");
+      setFeedback(
+        "#import-cot-feedback",
+        `PDF importado com sucesso! <strong>${res.itens_importados ?? itensSelecionados.length}</strong> item(ns) gravados · Total: <strong>${formatCurrency(res.valor_total || 0)}</strong>.`,
+        "success"
+      );
       await carregarTudo();
       showToast("Itens do PDF importados com sucesso!", "success");
     } catch (err) {
-      showToast(`Erro ao importar PDF: ${err.message}`, "error");
+      setFeedback("#import-cot-feedback", `Erro ao gravar itens do PDF: ${escapeHtml(err.message)}`, "error");
+      showToast(`Erro ao gravar itens do PDF: ${err.message}`, "error");
     }
   });
 }
