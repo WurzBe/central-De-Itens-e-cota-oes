@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import Body, FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_POSTGRES = bool(DATABASE_URL)
 
-app = FastAPI(title="Central de Cotações API", version="2.3.0")
+app = FastAPI(title="Central de Cotações API", version="2.3.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -246,20 +246,6 @@ class MaterialIn(BaseModel):
     unidade: str = "UN"
     grupo_tecnico: Optional[str] = None
     especificacao: Optional[str] = None
-
-
-class ItemBaseImport(BaseModel):
-    codigo: Optional[str] = None
-    nome: Optional[str] = None
-    descricao: Optional[str] = None
-    unidade: Optional[str] = "UN"
-    grupo_tecnico: Optional[str] = None
-    especificacao: Optional[str] = None
-
-
-class ImportarBaseJsonIn(BaseModel):
-    itens: List[ItemBaseImport] = Field(default_factory=list)
-    atualizar_existentes: bool = False
 
 
 class FornecedorIn(BaseModel):
@@ -750,9 +736,42 @@ def criar_material(payload: MaterialIn):
 
 
 @app.post("/api/gestao/materiais/importar-base-json")
-def importar_base_json(payload: ImportarBaseJsonIn = Body(...)):
-    if not payload.itens:
-        raise HTTPException(status_code=400, detail="Nenhum item enviado para importação.")
+async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]] = Body(default=None)):
+    body = payload
+    if body is None:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+
+    if isinstance(body, list):
+        itens_raw = body
+        atualizar_existentes = False
+    elif isinstance(body, dict):
+        itens_raw = (
+            body.get("itens")
+            or body.get("items")
+            or body.get("dados")
+            or body.get("registros")
+            or body.get("linhas")
+            or body.get("materiais")
+            or []
+        )
+        atualizar_existentes = bool(
+            body.get("atualizar_existentes")
+            or body.get("atualizar")
+            or body.get("overwrite")
+            or False
+        )
+    else:
+        itens_raw = []
+        atualizar_existentes = False
+
+    if not itens_raw or not isinstance(itens_raw, list):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payload inválido para importar base. Chaves recebidas: {list(body.keys()) if isinstance(body, dict) else type(body).__name__}",
+        )
 
     conn = _get_conn()
     try:
@@ -761,16 +780,44 @@ def importar_base_json(payload: ImportarBaseJsonIn = Body(...)):
         inseridos = 0
         atualizados = 0
 
-        for item in payload.itens:
-            nome_final = (item.nome or item.descricao or "").strip()
+        for item in itens_raw:
+            if not isinstance(item, dict):
+                continue
+
+            nome_final = str(
+                item.get("nome")
+                or item.get("descricao")
+                or item.get("descrição")
+                or item.get("material")
+                or item.get("item")
+                or ""
+            ).strip()
             if not nome_final:
                 continue
 
-            codigo_final = (item.codigo or "").strip() or None
-            unidade_final = (item.unidade or "UN").strip() or "UN"
-            spec_final = (item.especificacao or "").strip() or None
+            codigo_final = (
+                str(
+                    item.get("codigo")
+                    or item.get("código")
+                    or item.get("cod")
+                    or item.get("id")
+                    or ""
+                ).strip()
+                or None
+            )
+            unidade_final = str(item.get("unidade") or item.get("unid") or item.get("un") or "UN").strip() or "UN"
+            spec_final = (
+                str(
+                    item.get("especificacao")
+                    or item.get("especificação")
+                    or item.get("specs")
+                    or item.get("detalhes")
+                    or ""
+                ).strip()
+                or None
+            )
             grupo_final = (
-                (item.grupo_tecnico or "").strip()
+                str(item.get("grupo_tecnico") or item.get("grupo") or item.get("categoria") or "").strip()
                 or classificar_grupo_tecnico(f"{nome_final} {spec_final or ''}")
             )
 
@@ -794,7 +841,7 @@ def importar_base_json(payload: ImportarBaseJsonIn = Body(...)):
                     existente = row[0] if IS_POSTGRES else row["id"]
 
             if existente:
-                if payload.atualizar_existentes:
+                if atualizar_existentes:
                     cur.execute(
                         _sql(
                             """
