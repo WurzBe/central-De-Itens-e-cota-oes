@@ -1,0 +1,13 @@
+fastapi
+
+uvicorn
+
+python-multipart
+
+requests
+
+openpyxl
+
+pypdf
+
+pdfplumber
