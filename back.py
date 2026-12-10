@@ -164,24 +164,24 @@ def _sheets_invalidate(sheet: Optional[str] = None) -> None:
 def _sheets_next_id(sheet: str) -> int:
     rows = _sheets_get_all(sheet, force_refresh=True)
     max_id = 0
-    for r in rows:
-        try:
-            val = int(float(r.get("id") or 0))
-            if val > max_id:
-                max_id = val
-        except (ValueError, TypeError):
-            continue
-    return max_id + 1
-
-
-def _sheets_insert(sheet: str, data: Dict[str, Any], assign_id: bool = True) -> Any:
+def _sheets_insert_batch(sheet: str, rows: List[Dict[str, Any]]) -> List[Any]:
+    """Insere múltiplos registros na planilha em uma única chamada (com fallback para insert unitário)."""
+    if not rows:
+        return []
     with _SHEETS_LOCK:
-        registro = dict(data)
-        if assign_id and not registro.get("id"):
-            registro["id"] = _sheets_next_id(sheet)
-        _sheets_call({"action": "insert", "sheet": sheet, "data": registro})
-        _sheets_invalidate(sheet)
-        return registro.get("id")
+        try:
+            res = _sheets_call({"action": "insert_batch", "sheet": sheet, "rows": rows})
+            _sheets_invalidate(sheet)
+            return res.get("ids") or [r.get("id") for r in rows]
+        except Exception:
+            # Fallback compatível caso o Apps Script não tenha ação insert_batch
+            ids: List[Any] = []
+            for r in rows:
+                registro = dict(r)
+                _sheets_call({"action": "insert", "sheet": sheet, "data": registro})
+                ids.append(registro.get("id"))
+            _sheets_invalidate(sheet)
+            return ids
 
 
 def _sheets_update(sheet: str, id_val: Any, data: Dict[str, Any]) -> None:
@@ -1434,99 +1434,88 @@ def obter_bootstrap():
     conn = _get_conn()
     try:
         if IS_SHEETS:
-            materiais = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
-            materiais.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-
-            fornecedores = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
-            fornecedores.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-
-            vinculos_raw = _sheets_get_all("material_fornecedor_vinculos")
-            mat_map = {int(m["id"]): m for m in materiais if m.get("id") not in (None, "")}
-            forn_map = {int(f["id"]): f for f in fornecedores if f.get("id") not in (None, "")}
-
-            vinculos: List[Dict[str, Any]] = []
-            for v in vinculos_raw:
-                m = mat_map.get(int(v["material_id"])) if v.get("material_id") not in (None, "") else None
-                f = forn_map.get(int(v["fornecedor_id"])) if v.get("fornecedor_id") not in (None, "") else None
-                item = dict(v)
-                item["material_codigo"] = m.get("codigo") if m else None
-                item["material_nome"] = (m.get("nome") or m.get("descricao")) if m else None
-                item["fornecedor_nome"] = (f.get("razao_social") or f.get("nome")) if f else None
-                vinculos.append(item)
-            vinculos.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+            mats = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
+            forns = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
+            vincs_raw = _sheets_get_all("material_fornecedor_vinculos")
+            cots_raw = _sheets_get_all("cotacoes")
+            itens_raw = _sheets_get_all("cotacao_itens")
         else:
             cur = conn.cursor()
-            cur.execute("SELECT * FROM materiais ORDER BY id DESC")
-            materiais = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+            cur.execute("SELECT * FROM materiais")
+            mats = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
 
-            cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
-            fornecedores = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+            cur.execute("SELECT * FROM fornecedores")
+            forns = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
 
-            cur.execute(
-                """
-                SELECT
-                    v.id,
-                    v.material_id,
-                    v.fornecedor_id,
-                    v.tipo_relacao,
-                    v.fabricante_ofertado,
-                    v.data_interacao,
-                    v.criado_em,
-                    m.codigo AS material_codigo,
-                    COALESCE(NULLIF(m.nome, ''), m.descricao) AS material_nome,
-                    COALESCE(NULLIF(f.razao_social, ''), f.nome) AS fornecedor_nome
-                FROM material_fornecedor_vinculos v
-                LEFT JOIN materiais m ON m.id = v.material_id
-                LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
-                ORDER BY v.id DESC
-                """
+            cur.execute("SELECT * FROM material_fornecedor_vinculos")
+            vincs_raw = _rows_to_dicts(cur, cur.fetchall())
+
+            cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
+            cots_raw = _rows_to_dicts(cur, cur.fetchall())
+
+            cur.execute("SELECT * FROM cotacao_itens ORDER BY id ASC")
+            itens_raw = _rows_to_dicts(cur, cur.fetchall())
+
+        mat_map = {int(m["id"]): m for m in mats if m.get("id") not in (None, "")}
+        forn_map = {int(f["id"]): f for f in forns if f.get("id") not in (None, "")}
+
+        cots_temp: Dict[int, Dict[str, Any]] = {}
+        for c in cots_raw:
+            if c.get("id") not in (None, ""):
+                cots_temp[int(c["id"])] = _normalizar_cotacao(c)
+
+        itens_norm = [_normalizar_item_cotacao(it, mat_map, forn_map, cots_temp) for it in itens_raw]
+        itens_por_cotacao: Dict[int, List[Dict[str, Any]]] = {}
+        for it in itens_norm:
+            cid = it.get("cotacao_id")
+            if cid not in (None, ""):
+                itens_por_cotacao.setdefault(int(cid), []).append(it)
+
+        cotacoes_finais: List[Dict[str, Any]] = []
+        for c in cots_raw:
+            cid = int(c["id"]) if c.get("id") not in (None, "") else 0
+            c_itens = itens_por_cotacao.get(cid, [])
+            cot_norm = _normalizar_cotacao(c, c_itens)
+            cot_norm["qtd_itens"] = len(c_itens)
+            cotacoes_finais.append(cot_norm)
+        cotacoes_finais.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+
+        vinculos_finais: List[Dict[str, Any]] = []
+        for v in vincs_raw:
+            item_v = dict(v)
+            m_obj = mat_map.get(int(v["material_id"])) if v.get("material_id") not in (None, "") else None
+            f_obj = forn_map.get(int(v["fornecedor_id"])) if v.get("fornecedor_id") not in (None, "") else None
+            item_v["material_nome"] = (
+                item_v.get("material_nome")
+                or (m_obj.get("nome") or m_obj.get("descricao") if m_obj else None)
+                or f"Material #{v.get('material_id')}"
             )
-            vinculos = _rows_to_dicts(cur, cur.fetchall())
-
-        cotacoes, comparativo, _, _ = _carregar_contexto_cotacoes(conn)
-        comparativo_ord = sorted(
-            comparativo,
-            key=lambda x: (float(x.get("valor_unitario") or 0.0), -int(x.get("id") or 0)),
-        )
+            item_v["fornecedor_nome"] = (
+                item_v.get("fornecedor_nome")
+                or (f_obj.get("razao_social") or f_obj.get("nome") if f_obj else None)
+                or f"Fornecedor #{v.get('fornecedor_id')}"
+            )
+            vinculos_finais.append(item_v)
 
         return {
-            "materiais": materiais,
-            "fornecedores": fornecedores,
-            "vinculos": vinculos,
-            "cotacoes": cotacoes,
-            "comparativo": comparativo_ord,
+            "materiais": mats,
+            "fornecedores": forns,
+            "vinculos": vinculos_finais,
+            "cotacoes": cotacoes_finais,
+            "comparativo": itens_norm,
         }
     finally:
         if conn:
             conn.close()
 
 
-# ============================================================================
-# ROTAS DE MATERIAIS
-# ============================================================================
-@app.get("/api/materiais")
-def listar_materiais():
-    if IS_SHEETS:
-        mats = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
-        mats.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-        return mats
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM materiais ORDER BY id DESC")
-        return [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
-    finally:
-        conn.close()
-
-
 @app.post("/api/materiais")
 def criar_material(payload: MaterialIn):
     nome_final = (payload.nome or payload.descricao or "").strip()
     if not nome_final:
-        raise HTTPException(status_code=400, detail="Descrição/nome do material é obrigatório.")
+        raise HTTPException(status_code=400, detail="Informe o nome ou descrição do material.")
 
-    grupo_final = payload.grupo_tecnico or payload.categoria or classificar_grupo_tecnico(nome_final)
+    grupo_final = (payload.grupo_tecnico or payload.categoria or "").strip() or classificar_grupo_tecnico(nome_final)
     aplicacao_final = (payload.aplicacao or "").strip() or _detectar_aplicacao_texto(
         f"{nome_final} {payload.especificacao or ''} {payload.descricao_tecnica or ''} {grupo_final or ''}"
     )
@@ -1554,8 +1543,16 @@ def criar_material(payload: MaterialIn):
     }
 
     if IS_SHEETS:
-        new_id = _sheets_insert("materiais", dados)
-        return {"ok": True, "id": new_id}
+        existentes = _sheets_get_all("materiais")
+        next_id = 1
+        for m in existentes:
+            try:
+                next_id = max(next_id, int(float(m.get("id") or 0)) + 1)
+            except (ValueError, TypeError):
+                pass
+        dados["id"] = next_id
+        _sheets_insert_batch("materiais", [dados])
+        return {"ok": True, "id": next_id}
 
     conn = _get_conn()
     try:
@@ -1699,9 +1696,16 @@ async def importar_base_itens(
     agora = _now_iso()
     inseridos = 0
     atualizados = 0
+    novos_sheets: List[Dict[str, Any]] = []
+    proximo_id_sheets = 1
 
     if IS_SHEETS:
         existentes = _sheets_get_all("materiais", force_refresh=True)
+        for m in existentes:
+            try:
+                proximo_id_sheets = max(proximo_id_sheets, int(float(m.get("id") or 0)) + 1)
+            except (ValueError, TypeError):
+                pass
     else:
         conn = _get_conn()
         cur = conn.cursor()
@@ -1772,8 +1776,9 @@ async def importar_base_itens(
             else:
                 dados_mat["criado_em"] = agora
                 if IS_SHEETS:
-                    new_id = _sheets_insert("materiais", dados_mat)
-                    dados_mat["id"] = new_id
+                    dados_mat["id"] = proximo_id_sheets
+                    proximo_id_sheets += 1
+                    novos_sheets.append(dados_mat)
                 else:
                     new_id = _insert_dynamic(conn, "materiais", dados_mat, return_id=True)
                     dados_mat["id"] = new_id
@@ -1782,326 +1787,32 @@ async def importar_base_itens(
                 por_nome[desc.lower()] = dados_mat
                 inseridos += 1
 
+        if IS_SHEETS and novos_sheets:
+            _sheets_insert_batch("materiais", novos_sheets)
+
         if not IS_SHEETS:
             conn.commit()
+        return {"ok": True, "inseridos": inseridos, "atualizados": atualizados}
     finally:
         if not IS_SHEETS:
             conn.close()
-
-    return {"ok": True, "inseridos": inseridos, "atualizados": atualizados}
-
-
-# ============================================================================
-# ROTAS DE FORNECEDORES
-# ============================================================================
-@app.get("/api/fornecedores")
-def listar_fornecedores():
-    if IS_SHEETS:
-        forns = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
-        forns.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-        return forns
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
-        return [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
-    finally:
-        conn.close()
-
-
-@app.post("/api/fornecedores")
-def criar_fornecedor(payload: FornecedorIn):
-    nome_final = (payload.razao_social or payload.nome or payload.nome_fantasia or "").strip()
-    if not nome_final:
-        raise HTTPException(status_code=400, detail="Nome / Razão Social do fornecedor é obrigatório.")
-
-    dados = {
-        "nome": nome_final,
-        "razao_social": nome_final,
-        "nome_fantasia": payload.nome_fantasia,
-        "cnpj": payload.cnpj,
-        "contato": payload.contato,
-        "email": payload.email,
-        "telefone": payload.telefone,
-        "site": payload.site,
-        "observacoes": payload.observacoes,
-        "criado_em": _now_iso(),
-    }
-
-    if IS_SHEETS:
-        new_id = _sheets_insert("fornecedores", dados)
-        return {"ok": True, "id": new_id}
-
-    conn = _get_conn()
-    try:
-        new_id = _insert_dynamic(conn, "fornecedores", dados, return_id=True)
-        conn.commit()
-        return {"ok": True, "id": new_id}
-    finally:
-        conn.close()
-
-
-@app.put("/api/fornecedores/{fornecedor_id}")
-def atualizar_fornecedor(fornecedor_id: int, payload: Dict[str, Any] = Body(...)):
-    dados = dict(payload)
-    if "razao_social" in dados and dados["razao_social"]:
-        dados["nome"] = dados["razao_social"]
-    elif "nome" in dados and dados["nome"]:
-        dados["razao_social"] = dados["nome"]
-
-    if IS_SHEETS:
-        _sheets_update("fornecedores", fornecedor_id, dados)
-        return {"ok": True, "id": fornecedor_id}
-
-    conn = _get_conn()
-    try:
-        _update_dynamic(conn, "fornecedores", fornecedor_id, dados)
-        conn.commit()
-        return {"ok": True, "id": fornecedor_id}
-    finally:
-        conn.close()
-
-
-@app.delete("/api/fornecedores/{fornecedor_id}")
-def excluir_fornecedor(fornecedor_id: int):
-    if IS_SHEETS:
-        _sheets_delete("fornecedores", "id", fornecedor_id)
-        return {"ok": True, "id": fornecedor_id}
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute(_sql("DELETE FROM fornecedores WHERE id = ?"), (fornecedor_id,))
-        conn.commit()
-        return {"ok": True, "id": fornecedor_id}
-    finally:
-        conn.close()
-
-
-# ============================================================================
-# ROTAS DE VÍNCULOS MATERIAL <-> FORNECEDOR
-# ============================================================================
-@app.get("/api/vinculos")
-def listar_vinculos():
-    if IS_SHEETS:
-        vincs = _sheets_get_all("material_fornecedor_vinculos")
-        mat_map = {int(m["id"]): m for m in _sheets_get_all("materiais") if m.get("id") not in (None, "")}
-        forn_map = {int(f["id"]): f for f in _sheets_get_all("fornecedores") if f.get("id") not in (None, "")}
-        saida: List[Dict[str, Any]] = []
-        for v in vincs:
-            m = mat_map.get(int(v["material_id"])) if v.get("material_id") not in (None, "") else None
-            f = forn_map.get(int(v["fornecedor_id"])) if v.get("fornecedor_id") not in (None, "") else None
-            item = dict(v)
-            item["material_codigo"] = m.get("codigo") if m else None
-            item["material_nome"] = (m.get("nome") or m.get("descricao")) if m else None
-            item["fornecedor_nome"] = (f.get("razao_social") or f.get("nome")) if f else None
-            saida.append(item)
-        saida.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-        return saida
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT
-                v.id,
-                v.material_id,
-                v.fornecedor_id,
-                v.tipo_relacao,
-                v.fabricante_ofertado,
-                v.data_interacao,
-                v.criado_em,
-                m.codigo AS material_codigo,
-                COALESCE(NULLIF(m.nome, ''), m.descricao) AS material_nome,
-                COALESCE(NULLIF(f.razao_social, ''), f.nome) AS fornecedor_nome
-            FROM material_fornecedor_vinculos v
-            LEFT JOIN materiais m ON m.id = v.material_id
-            LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
-            ORDER BY v.id DESC
-            """
-        )
-        return _rows_to_dicts(cur, cur.fetchall())
-    finally:
-        conn.close()
-
-
-@app.post("/api/vinculos")
-def criar_vinculo(payload: VinculoIn):
-    dados = {
-        "material_id": payload.material_id,
-        "fornecedor_id": payload.fornecedor_id,
-        "tipo_relacao": payload.tipo_relacao or "Fornecedor",
-        "fabricante_ofertado": payload.fabricante_ofertado,
-        "data_interacao": payload.data_interacao or _today_str(),
-        "criado_em": _now_iso(),
-    }
-
-    if IS_SHEETS:
-        new_id = _sheets_insert("material_fornecedor_vinculos", dados)
-        return {"ok": True, "id": new_id}
-
-    conn = _get_conn()
-    try:
-        new_id = _insert_dynamic(conn, "material_fornecedor_vinculos", dados, return_id=True)
-        conn.commit()
-        return {"ok": True, "id": new_id}
-    finally:
-        conn.close()
-
-
-@app.delete("/api/vinculos/{vinculo_id}")
-def excluir_vinculo(vinculo_id: int):
-    if IS_SHEETS:
-        _sheets_delete("material_fornecedor_vinculos", "id", vinculo_id)
-        return {"ok": True, "id": vinculo_id}
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute(_sql("DELETE FROM material_fornecedor_vinculos WHERE id = ?"), (vinculo_id,))
-        conn.commit()
-        return {"ok": True, "id": vinculo_id}
-    finally:
-        conn.close()
-
-
-# ============================================================================
-# ROTAS DE COTAÇÕES, COMPARATIVO E IMPORTAÇÃO (PDF / JSON)
-# ============================================================================
-@app.get("/api/cotacoes")
-def listar_cotacoes():
-    conn = _get_conn()
-    try:
-        cotacoes, _, _, _ = _carregar_contexto_cotacoes(conn)
-        return cotacoes
-    finally:
-        if conn:
-            conn.close()
-
-
-@app.get("/api/cotacoes/{cotacao_id}")
-def detalhar_cotacao(cotacao_id: int):
-    conn = _get_conn()
-    try:
-        cotacoes, itens, _, _ = _carregar_contexto_cotacoes(conn)
-        cot_obj = next((c for c in cotacoes if int(c.get("id") or 0) == int(cotacao_id)), None)
-        if not cot_obj:
-            raise HTTPException(status_code=404, detail="Cotação não encontrada.")
-        c_itens = [it for it in itens if int(it.get("cotacao_id") or 0) == int(cotacao_id)]
-        return {"cotacao": cot_obj, "itens": c_itens}
-    finally:
-        if conn:
-            conn.close()
-
-
-@app.delete("/api/cotacoes/{cotacao_id}")
-def excluir_cotacao(cotacao_id: int):
-    if IS_SHEETS:
-        _sheets_delete("cotacao_itens", "cotacao_id", cotacao_id)
-        _sheets_delete("cotacoes", "id", cotacao_id)
-        return {"ok": True, "id": cotacao_id}
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        cur.execute(_sql("DELETE FROM cotacao_itens WHERE cotacao_id = ?"), (cotacao_id,))
-        cur.execute(_sql("DELETE FROM cotacoes WHERE id = ?"), (cotacao_id,))
-        conn.commit()
-        return {"ok": True, "id": cotacao_id}
-    finally:
-        conn.close()
-
-
-@app.get("/api/comparativo")
-def comparar_cotacoes(material_id: Optional[int] = None, q: Optional[str] = None):
-    conn = _get_conn()
-    try:
-        _, itens_finais, _, _ = _carregar_contexto_cotacoes(conn)
-        resultado = itens_finais
-
-        if material_id is not None:
-            resultado = [it for it in resultado if it.get("material_id") not in (None, "") and int(it["material_id"]) == int(material_id)]
-
-        if q and q.strip():
-            termo = q.strip().lower()
-            resultado = [
-                it
-                for it in resultado
-                if termo in str(it.get("descricao") or "").lower()
-                or termo in str(it.get("fabricante") or "").lower()
-                or termo in str(it.get("fornecedor_nome") or "").lower()
-                or termo in str(it.get("cotacao_numero") or "").lower()
-            ]
-
-        resultado.sort(key=lambda x: (float(x.get("valor_unitario") or 0.0), -int(x.get("id") or 0)))
-        return resultado
-    finally:
-        if conn:
-            conn.close()
-
-
-@app.post("/api/cotacoes/pdf/preview")
-async def preview_cotacao_pdf(file: UploadFile = File(...)):
-    if not file:
-        raise HTTPException(status_code=400, detail="Arquivo PDF não enviado.")
-
-    pdf_bytes = await file.read()
-    if not pdf_bytes:
-        raise HTTPException(status_code=400, detail="Arquivo PDF vazio.")
-
-    hash_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
-    texto_extraido, tabelas_extraidas, metodo = extrair_texto_pdf(pdf_bytes)
-    parsed = parsear_cotacao_texto(texto_extraido, tabelas=tabelas_extraidas)
-    cab = parsed["cabecalho"]
-    itens = parsed["itens"]
-
-    conn = _get_conn()
-    try:
-        if IS_SHEETS:
-            materiais = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
-        else:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM materiais")
-            materiais = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
-        _enriquecer_sugestoes_materiais(itens, materiais)
-        dup, msg_dup = _verificar_duplicidade(conn, hash_sha256, cab.get("numero"), cab.get("fornecedor"))
-    finally:
-        if conn:
-            conn.close()
-
-    total_estimado = round(sum(float(i.get("valor_total") or 0.0) for i in itens), 2)
-
-    return {
-        "nome_arquivo": file.filename,
-        "hash_arquivo": hash_sha256,
-        "metodo_extracao": metodo,
-        "cabecalho": cab,
-        "itens": itens,
-        "valor_total_estimado": total_estimado,
-        "duplicada_existente": dup,
-        "duplicada_mensagem": msg_dup,
-        "texto_preview": texto_extraido[:3000],
-    }
-
-
 @app.post("/api/cotacoes/importar-json")
 def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
     if not payload.itens:
-        raise HTTPException(status_code=400, detail="A cotação precisa ter pelo menos um item.")
+        raise HTTPException(status_code=400, detail="Nenhum item enviado para importação.")
 
-    cab = payload.cabecalho
-    fornecedor_nome = (cab.fornecedor or "Fornecedor não informado").strip()
+    cab = payload.cabecalho or CabecalhoCotacao()
+    fornecedor_nome = (cab.fornecedor or "").strip() or "Fornecedor não informado"
     numero = (cab.numero or cab.processo or "").strip()
     data_emissao = (cab.data_emissao or cab.data_cotacao or "").strip() or _today_str()
-    frete_val = (cab.frete or "").strip() or None
+    frete_val = (cab.frete or "").strip() or "A confirmar"
 
     conn = _get_conn()
     try:
-        dup, msg_dup = _verificar_duplicidade(conn, payload.hash_arquivo, numero, fornecedor_nome)
-        if dup and not payload.permitir_duplicado:
-            raise HTTPException(status_code=409, detail=msg_dup or "Cotação possivelmente duplicada.")
+        if not payload.permitir_duplicado:
+            duplicado, motivo = _verificar_duplicidade(conn, payload.hash_arquivo, numero, fornecedor_nome)
+            if duplicado:
+                raise HTTPException(status_code=409, detail=motivo)
 
         agora = _now_iso()
         total_cotacao = 0.0
@@ -2109,6 +1820,8 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
 
         if IS_SHEETS:
             forns = _sheets_get_all("fornecedores")
+            mats_sheets = _sheets_get_all("materiais")
+            cots_sheets = _sheets_get_all("cotacoes")
             fornecedor_id_sheets: Optional[int] = None
             if fornecedor_nome:
                 fn_low = fornecedor_nome.lower()
@@ -2116,6 +1829,30 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     if str(f.get("razao_social") or f.get("nome") or "").strip().lower() == fn_low:
                         fornecedor_id_sheets = int(f["id"])
                         break
+
+            next_forn_id = 1
+            for f in forns:
+                try:
+                    next_forn_id = max(next_forn_id, int(float(f.get("id") or 0)) + 1)
+                except (ValueError, TypeError):
+                    pass
+
+            next_mat_id = 1
+            for m in mats_sheets:
+                try:
+                    next_mat_id = max(next_mat_id, int(float(m.get("id") or 0)) + 1)
+                except (ValueError, TypeError):
+                    pass
+
+            next_cot_id = 1
+            for c in cots_sheets:
+                try:
+                    next_cot_id = max(next_cot_id, int(float(c.get("id") or 0)) + 1)
+                except (ValueError, TypeError):
+                    pass
+
+            novos_forns_sheets: List[Dict[str, Any]] = []
+            novos_mats_sheets: List[Dict[str, Any]] = []
 
             for item in payload.itens:
                 qtd = float(item.quantidade or 0.0)
@@ -2133,25 +1870,27 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
 
                 item_forn_id = item.fornecedor_id or fornecedor_id_sheets
                 if not item_forn_id:
-                    item_forn_id = int(
-                        _sheets_insert(
-                            "fornecedores",
-                            {
-                                "nome": fornecedor_nome,
-                                "razao_social": fornecedor_nome,
-                                "criado_em": agora,
-                            },
-                        )
-                    )
+                    item_forn_id = next_forn_id
+                    next_forn_id += 1
                     fornecedor_id_sheets = item_forn_id
+                    novos_forns_sheets.append(
+                        {
+                            "id": item_forn_id,
+                            "nome": fornecedor_nome,
+                            "razao_social": fornecedor_nome,
+                            "criado_em": agora,
+                        }
+                    )
 
                 mat_id = item.material_id
                 grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
                 if not mat_id:
+                    mat_id = next_mat_id
+                    next_mat_id += 1
                     aplic = _detectar_aplicacao_texto(item.descricao)
-                    mat_id = _sheets_insert(
-                        "materiais",
+                    novos_mats_sheets.append(
                         {
+                            "id": mat_id,
                             "codigo": item.tag,
                             "nome": item.descricao,
                             "descricao": item.descricao,
@@ -2166,7 +1905,7 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                             "modelo": item.modelo,
                             "status": "Em revisão",
                             "criado_em": agora,
-                        },
+                        }
                     )
 
                 total_cotacao += v_total
@@ -2192,30 +1931,42 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                     }
                 )
 
+            if novos_forns_sheets:
+                _sheets_insert_batch("fornecedores", novos_forns_sheets)
+            if novos_mats_sheets:
+                _sheets_insert_batch("materiais", novos_mats_sheets)
+
             total_cotacao = round(total_cotacao, 2)
             numero_final = numero or f"COT-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-            cotacao_id = _sheets_insert(
+            cotacao_id = next_cot_id
+            _sheets_insert_batch(
                 "cotacoes",
-                {
-                    "numero": numero_final,
-                    "processo": numero_final,
-                    "fornecedor_id": fornecedor_id_sheets,
-                    "fornecedor_nome": fornecedor_nome,
-                    "data_emissao": data_emissao,
-                    "data_cotacao": data_emissao,
-                    "frete": frete_val,
-                    "status": "Importada",
-                    "observacoes": cab.observacoes or "",
-                    "valor_total": total_cotacao,
-                    "hash_arquivo": payload.hash_arquivo,
-                    "nome_arquivo": payload.nome_arquivo,
-                    "criado_em": agora,
-                },
+                [
+                    {
+                        "id": cotacao_id,
+                        "numero": numero_final,
+                        "processo": numero_final,
+                        "fornecedor_id": fornecedor_id_sheets,
+                        "fornecedor_nome": fornecedor_nome,
+                        "data_emissao": data_emissao,
+                        "data_cotacao": data_emissao,
+                        "frete": frete_val,
+                        "status": "Importada",
+                        "observacoes": cab.observacoes or "",
+                        "valor_total": total_cotacao,
+                        "hash_arquivo": payload.hash_arquivo,
+                        "nome_arquivo": payload.nome_arquivo,
+                        "criado_em": agora,
+                    }
+                ],
             )
+            itens_batch = []
             for ir in itens_resolvidos:
                 item_sheet = dict(ir)
                 item_sheet["cotacao_id"] = cotacao_id
-                _sheets_insert("cotacao_itens", item_sheet)
+                itens_batch.append(item_sheet)
+            if itens_batch:
+                _sheets_insert_batch("cotacao_itens", itens_batch)
 
             return {
                 "ok": True,
@@ -2224,183 +1975,6 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
                 "itens_importados": len(itens_resolvidos),
             }
 
-        cur = conn.cursor()
-        fornecedor_id_sql: Optional[int] = None
-        if fornecedor_nome:
-            cur.execute(
-                _sql("SELECT id FROM fornecedores WHERE LOWER(TRIM(COALESCE(razao_social, nome))) = LOWER(TRIM(?)) LIMIT 1"),
-                (fornecedor_nome,),
-            )
-            f_row = cur.fetchone()
-            if f_row:
-                fornecedor_id_sql = int(_row_id(f_row))
-
-        for item in payload.itens:
-            qtd = float(item.quantidade or 0.0)
-            v_unit_raw = item.valor_unitario if item.valor_unitario is not None else item.preco_unitario
-            v_unit = float(v_unit_raw or 0.0)
-            v_total = float(item.valor_total or 0.0)
-
-            if v_total <= 0 and qtd > 0 and v_unit > 0:
-                v_total = round(qtd * v_unit, 4)
-            elif v_unit <= 0 and qtd > 0 and v_total > 0:
-                v_unit = round(v_total / qtd, 4)
-
-            if v_total <= 0 and v_unit <= 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Item '{item.descricao}' sem valor unitário ou total.",
-                )
-
-            item_forn_id = item.fornecedor_id or fornecedor_id_sql
-            if not item_forn_id:
-                item_forn_id = int(
-                    _insert_dynamic(
-                        conn,
-                        "fornecedores",
-                        {
-                            "nome": fornecedor_nome,
-                            "razao_social": fornecedor_nome,
-                            "criado_em": agora,
-                        },
-                        return_id=True,
-                    )
-                )
-                fornecedor_id_sql = item_forn_id
-
-            mat_id = item.material_id
-            grupo = item.grupo_tecnico or classificar_grupo_tecnico(item.descricao)
-            if not mat_id:
-                aplic = _detectar_aplicacao_texto(item.descricao)
-                mat_id = _insert_dynamic(
-                    conn,
-                    "materiais",
-                    {
-                        "codigo": item.tag,
-                        "nome": item.descricao,
-                        "descricao": item.descricao,
-                        "unidade": item.unidade or "UN",
-                        "categoria": grupo,
-                        "grupo_tecnico": grupo,
-                        "aplicacao": aplic,
-                        "dn": item.dn,
-                        "de": item.de,
-                        "pn": item.pn,
-                        "fabricante": item.fabricante,
-                        "modelo": item.modelo,
-                        "status": "Em revisão",
-                        "criado_em": agora,
-                    },
-                    return_id=True,
-                )
-
-            total_cotacao += v_total
-            itens_resolvidos.append(
-                {
-                    "material_id": int(mat_id),
-                    "fornecedor_id": int(item_forn_id),
-                    "descricao": item.descricao,
-                    "fabricante": item.fabricante,
-                    "modelo": item.modelo,
-                    "tag": item.tag,
-                    "dn": item.dn,
-                    "de": item.de,
-                    "pn": item.pn,
-                    "quantidade": qtd if qtd > 0 else 1.0,
-                    "unidade": item.unidade or "UN",
-                    "valor_unitario": v_unit,
-                    "preco_unitario": v_unit,
-                    "valor_total": v_total,
-                    "prazo_entrega": item.prazo_entrega,
-                    "observacoes": item.observacoes,
-                    "grupo_tecnico": grupo,
-                }
-            )
-
-        total_cotacao = round(total_cotacao, 2)
-        numero_final = numero or f"COT-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-
-        cotacao_id = _insert_dynamic(
-            conn,
-            "cotacoes",
-            {
-                "numero": numero_final,
-                "processo": numero_final,
-                "fornecedor_id": fornecedor_id_sql,
-                "fornecedor_nome": fornecedor_nome,
-                "data_emissao": data_emissao,
-                "data_cotacao": data_emissao,
-                "frete": frete_val,
-                "status": "Importada",
-                "observacoes": cab.observacoes or "",
-                "valor_total": total_cotacao,
-                "hash_arquivo": payload.hash_arquivo,
-                "nome_arquivo": payload.nome_arquivo,
-                "criado_em": agora,
-            },
-            return_id=True,
-        )
-
-        for ir in itens_resolvidos:
-            _insert_dynamic(
-                conn,
-                "cotacao_itens",
-                {
-                    "cotacao_id": cotacao_id,
-                    "material_id": ir["material_id"],
-                    "fornecedor_id": ir["fornecedor_id"],
-                    "descricao": ir["descricao"],
-                    "fabricante": ir["fabricante"],
-                    "modelo": ir["modelo"],
-                    "tag": ir["tag"],
-                    "dn": ir["dn"],
-                    "de": ir["de"],
-                    "pn": ir["pn"],
-                    "quantidade": ir["quantidade"],
-                    "unidade": ir["unidade"],
-                    "valor_unitario": ir["valor_unitario"],
-                    "preco_unitario": ir["preco_unitario"],
-                    "valor_total": ir["valor_total"],
-                    "prazo_entrega": ir["prazo_entrega"],
-                    "observacoes": ir["observacoes"],
-                    "grupo_tecnico": ir["grupo_tecnico"],
-                },
-                return_id=False,
-            )
-
-        conn.commit()
-        return {
-            "ok": True,
-            "cotacao_id": cotacao_id,
-            "valor_total": total_cotacao,
-            "itens_importados": len(itens_resolvidos),
-        }
-    except HTTPException:
-        if conn:
-            conn.rollback()
-        raise
-    except Exception as exc:
-        if conn:
-            conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao importar cotação: {exc}") from exc
-    finally:
-        if conn:
-            conn.close()
-
-
-@app.get("/api/backup/export")
-def exportar_backup():
-    conn = _get_conn()
-    try:
-        if IS_SHEETS:
-            return {
-                "exportado_em": _now_iso(),
-                "materiais": _sheets_get_all("materiais"),
-                "fornecedores": _sheets_get_all("fornecedores"),
-                "vinculos": _sheets_get_all("material_fornecedor_vinculos"),
-                "cotacoes": _sheets_get_all("cotacoes"),
-                "cotacao_itens": _sheets_get_all("cotacao_itens"),
-            }
         cur = conn.cursor()
         cur.execute("SELECT * FROM materiais")
         mats = _rows_to_dicts(cur, cur.fetchall())
