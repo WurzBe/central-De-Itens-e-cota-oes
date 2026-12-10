@@ -908,22 +908,52 @@ function lerPlanilhaCotacaoLocal(file, abaNome, cabecalhoPadrao) {
       try {
         const wb = XLSX.read(ev.target.result, { type: "array" });
         const sheetName = (abaNome && wb.SheetNames.includes(abaNome)) ? abaNome : wb.SheetNames[0];
-        const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: "" });
-        const itens = rows.map((r) => {
-          const keys = Object.keys(r);
+        const sheet = wb.Sheets[sheetName];
+        const matriz = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+
+        // Detecta automaticamente a linha real de cabeçalho nas primeiras 15 linhas
+        let headerRowIdx = 0;
+        for (let r = 0; r < Math.min(matriz.length, 15); r++) {
+          const linhaLow = (matriz[r] || []).map(c => String(c || "").trim().toLowerCase());
+          const temDesc = linhaLow.some(c => /descri|material|produto|especifica/.test(c));
+          const temPrecoOuQtd = linhaLow.some(c => /qtd|qtde|quant|unit|preco|preço|total|vlr/.test(c));
+          if (temDesc && temPrecoOuQtd) {
+            headerRowIdx = r;
+            break;
+          }
+        }
+
+        const headers = (matriz[headerRowIdx] || []).map((h, i) => String(h || `col_${i}`).trim());
+        const itens = [];
+
+        for (let r = headerRowIdx + 1; r < matriz.length; r++) {
+          const rowArr = matriz[r] || [];
+          if (!rowArr.some(c => String(c ?? "").trim() !== "")) continue;
+
+          const obj = {};
+          headers.forEach((h, i) => {
+            obj[h] = rowArr[i] ?? "";
+          });
+
+          const keys = Object.keys(obj);
           const getVal = (regex) => {
             const k = keys.find(key => regex.test(key.trim().toLowerCase()));
-            return k ? r[k] : "";
+            return k ? obj[k] : "";
           };
-          const desc = String(getVal(/descri|material|produto|nome/) || "").trim();
+
+          const desc = String(getVal(/descri|material|produto|especifica|nome/) || "").trim();
+          if (!desc || /^(total|subtotal)$/i.test(desc)) continue;
+
           const qtd = Number(String(getVal(/qtd|qtde|quant/) || "1").replace(",", ".")) || 1;
           const un = String(getVal(/^un|und|unid/) || "UN").trim() || "UN";
           const vUnit = Number(String(getVal(/unit|preco|preço|vlr/) || "0").replace(/[^\d,.-]/g, "").replace(",", ".")) || 0;
           const vTotRaw = Number(String(getVal(/total/) || "0").replace(/[^\d,.-]/g, "").replace(",", ".")) || 0;
           const vTot = vTotRaw > 0 ? vTotRaw : round2(qtd * vUnit);
-          const rawCod = getVal(/c[oó]d|caj|tag|sku|ref|item/);
+
+          const rawCod = getVal(/c[oó]d|caj|tag|sku|ref|item/) || (headers.length > 1 && !/descri/i.test(headers[0]) ? rowArr[0] : "");
           const codLimpo = String(rawCod ?? "").trim().replace(/\.0$/, "");
-          return {
+
+          itens.push({
             descricao: desc,
             quantidade: qtd,
             unidade: un,
@@ -933,8 +963,8 @@ function lerPlanilhaCotacaoLocal(file, abaNome, cabecalhoPadrao) {
             fabricante: String(getVal(/fab|marca/) || "").trim(),
             tag: codLimpo,
             alerta: !desc || (vUnit <= 0 && vTot <= 0)
-          };
-        }).filter(it => it.descricao);
+          });
+        }
 
         const totalEst = itens.reduce((acc, it) => acc + (Number(it.valor_total) || 0), 0);
         resolve({
