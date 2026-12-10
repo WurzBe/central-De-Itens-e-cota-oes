@@ -84,7 +84,25 @@ function formatDateBR(iso) {
   return s;
 }
 
+function formatBRL(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return "R$ 0,00";
+  return num.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
 function showToast(msg, type = "info") {
+  const toastEl = $("#toast");
+  if (toastEl) {
+    toastEl.textContent = msg;
+    toastEl.className = `toast ${type}`;
+    toastEl.classList.remove("hidden");
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => {
+      toastEl.classList.add("hidden");
+    }, 3800);
+    return;
+  }
+
   let container = $("#toast-container");
   if (!container) {
     container = document.createElement("div");
@@ -315,12 +333,12 @@ function atualizarContadoresDashboard() {
     }
   };
 
-  setTxt(["#resumo-materiais", "#kpi-total-materiais", "#stat-materiais"], totalMat);
-  setTxt(["#kpi-validados", "#stat-validados"], validados);
-  setTxt(["#kpi-revisao", "#stat-revisao"], emRevisao);
-  setTxt(["#resumo-fornecedores", "#kpi-fornecedores", "#stat-fornecedores"], totalForn);
-  setTxt(["#resumo-vinculos", "#kpi-vinculos", "#stat-vinculos"], totalVinc);
-  setTxt(["#resumo-cotacoes", "#kpi-cotacoes", "#stat-cotacoes"], totalCots);
+  setTxt(["#kpi-mat", "#resumo-materiais", "#kpi-total-materiais", "#stat-materiais", "#kpi-c-mat"], totalMat);
+  setTxt(["#kpi-c-val", "#kpi-validados", "#stat-validados"], validados);
+  setTxt(["#kpi-c-rev", "#kpi-revisao", "#stat-revisao"], emRevisao);
+  setTxt(["#kpi-forn", "#resumo-fornecedores", "#kpi-fornecedores", "#stat-fornecedores", "#kpi-c-forn"], totalForn);
+  setTxt(["#kpi-cot", "#resumo-cotacoes", "#kpi-cotacoes", "#stat-cotacoes"], totalCots);
+  setTxt(["#kpi-ax", "#resumo-vinculos", "#kpi-vinculos", "#stat-vinculos", "#kpi-c-vinc"], totalVinc);
 }
 
 function atualizarSelectsGlobais() {
@@ -339,11 +357,20 @@ function atualizarSelectsGlobais() {
     )
     .join("");
 
+  if ($("#vinc-mat-select")) {
+    $("#vinc-mat-select").innerHTML = `<option value="">Selecione o material...</option>${matOptions}`;
+  }
+  if ($("#vinc-forn-select")) {
+    $("#vinc-forn-select").innerHTML = `<option value="">Selecione o fornecedor...</option>${fornOptions}`;
+  }
   if ($("#vinc-mat")) {
     $("#vinc-mat").innerHTML = `<option value="">Selecione o material...</option>${matOptions}`;
   }
   if ($("#vinc-forn")) {
     $("#vinc-forn").innerHTML = `<option value="">Selecione o fornecedor...</option>${fornOptions}`;
+  }
+  if ($("#cot-man-forn-select")) {
+    $("#cot-man-forn-select").innerHTML = `<option value="">Selecione ou digite no campo...</option>${fornOptions}`;
   }
   if ($("#cot-forn")) {
     $("#cot-forn").innerHTML = `<option value="">Selecione ou digite no campo...</option>${fornOptions}`;
@@ -352,7 +379,7 @@ function atualizarSelectsGlobais() {
     $("#cot-item-mat").innerHTML = `<option value="">(Avulso / Criar automático)</option>${matOptions}`;
   }
 
-  const catSel = $("#filtro-cat");
+  const catSel = $("#filtro-categoria") || $("#filtro-cat");
   if (catSel) {
     const atual = catSel.value;
     const cats = new Set();
@@ -364,9 +391,27 @@ function atualizarSelectsGlobais() {
       `<option value="">Todas as categorias</option>` +
       Array.from(cats)
         .sort()
-        .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
+        .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(labelGrupoTecnico(c))}</option>`)
         .join("");
     if (atual) catSel.value = atual;
+  }
+
+  const fabSel = $("#filtro-material");
+  if (fabSel) {
+    const atualFab = fabSel.value;
+    const fabs = new Set();
+    for (const m of state.materiais) {
+      if (m.material_fabricacao) fabs.add(String(m.material_fabricacao).trim());
+      if (m.fabricante) fabs.add(String(m.fabricante).trim());
+    }
+    fabSel.innerHTML =
+      `<option value="">Todos os materiais</option>` +
+      Array.from(fabs)
+        .filter(Boolean)
+        .sort((a, b) => a.localeCompare(b, "pt-BR"))
+        .map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`)
+        .join("");
+    if (atualFab) fabSel.value = atualFab;
   }
 }
 
@@ -491,14 +536,17 @@ async function carregarTudo({ forcarRede = false } = {}) {
 }
 
 function getMateriaisFiltrados() {
-  const busca = normalizarSemAcentosRapido($("#busca-catalogo")?.value || "").trim();
-  const cat = ($("#filtro-cat")?.value || "").trim().toLowerCase();
+  const busca = normalizarSemAcentosRapido(
+    $("#filtro-busca")?.value || $("#busca-catalogo")?.value || ""
+  ).trim();
+  const cat = ($("#filtro-categoria")?.value || $("#filtro-cat")?.value || "").trim().toLowerCase();
+  const fabFiltro = ($("#filtro-material")?.value || "").trim().toLowerCase();
   const aplic = ($("#filtro-aplicacao")?.value || "").trim().toLowerCase();
   const status = ($("#filtro-status")?.value || "").trim().toLowerCase();
   const apenasCotados = Boolean($("#filtro-so-cotados")?.checked);
-  const ordem = ($("#filtro-ordem")?.value || $("#ordem-catalogo")?.value || "codigo_asc").trim();
+  const ordem = ($("#filtro-ordem")?.value || $("#ordem-catalogo")?.value || "codigo").trim();
 
-  const chaveAtual = `${state.materiais.length}|${busca}|${cat}|${aplic}|${status}|${apenasCotados}|${ordem}`;
+  const chaveAtual = `${state.materiais.length}|${busca}|${cat}|${fabFiltro}|${aplic}|${status}|${apenasCotados}|${ordem}`;
   if (state.cacheFiltro.chave === chaveAtual) {
     return state.cacheFiltro.lista;
   }
@@ -507,6 +555,10 @@ function getMateriaisFiltrados() {
 
   for (const m of state.materiais) {
     if (cat && String(m.categoria || m.grupo_tecnico || "").toLowerCase() !== cat) continue;
+    if (fabFiltro) {
+      const mFab = String(m.material_fabricacao || m.fabricante || "").trim().toLowerCase();
+      if (mFab !== fabFiltro) continue;
+    }
     if (status && String(m.status || "Em revisão").toLowerCase() !== status) continue;
 
     if (aplic) {
@@ -523,7 +575,7 @@ function getMateriaisFiltrados() {
       const blob =
         state.indices.textoBuscaMateriais.get(Number(m.id)) ||
         normalizarSemAcentosRapido(
-          `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.especificacao || ""} ${m.fabricante || ""} ${m.modelo || ""} ${m.dn || ""} ${m.pn || ""} ${m.aplicacao || ""}`
+          `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.especificacao || ""} ${m.fabricante || ""} ${m.material_fabricacao || ""} ${m.modelo || ""} ${m.dn || ""} ${m.pn || ""} ${m.aplicacao || ""}`
         );
       if (!blob.includes(busca)) continue;
     }
@@ -532,11 +584,26 @@ function getMateriaisFiltrados() {
   }
 
   filtrados.sort((a, b) => {
-    if (ordem === "nome_asc") {
+    if (ordem === "descricao_asc" || ordem === "nome_asc") {
       return String(a.nome || a.descricao || "").localeCompare(
         String(b.nome || b.descricao || ""),
         "pt-BR"
       );
+    }
+    if (ordem === "descricao_desc") {
+      return String(b.nome || b.descricao || "").localeCompare(
+        String(a.nome || a.descricao || ""),
+        "pt-BR"
+      );
+    }
+    if (ordem === "categoria") {
+      return String(a.categoria || a.grupo_tecnico || "").localeCompare(
+        String(b.categoria || b.grupo_tecnico || ""),
+        "pt-BR"
+      );
+    }
+    if (ordem === "dn") {
+      return String(a.dn || "").localeCompare(String(b.dn || ""), "pt-BR", { numeric: true });
     }
     if (ordem === "menor_preco") {
       const pa = resumoPrecoMaterial(a.id).menorPreco ?? Infinity;
@@ -669,6 +736,11 @@ function montarLinhaTabelaMaterialHtml(m) {
 
 function renderCatalogo() {
   const token = ++state.renderToken;
+  const tamSel = Number($("#filtro-tamanho")?.value || 0);
+  if (tamSel > 0) {
+    state.itensPorPagina = tamSel;
+  }
+
   const lista = getMateriaisFiltrados();
   const total = lista.length;
   const totalPaginas = Math.max(1, Math.ceil(total / state.itensPorPagina));
@@ -678,7 +750,7 @@ function renderCatalogo() {
   const inicio = (state.paginaAtual - 1) * state.itensPorPagina;
   const paginaItens = lista.slice(inicio, inicio + state.itensPorPagina);
 
-  const contador = $("#catalogo-contador");
+  const contador = $("#contador-resultados") || $("#catalogo-contador");
   if (contador) {
     contador.textContent =
       total === 0
@@ -686,26 +758,23 @@ function renderCatalogo() {
         : `Exibindo ${inicio + 1}–${Math.min(inicio + paginaItens.length, total)} de ${total} materiais`;
   }
 
-  const pagInfo = $("#paginacao-info");
+  const pagInfo = $("#info-pagina") || $("#paginacao-info");
   if (pagInfo) pagInfo.textContent = `Página ${state.paginaAtual} de ${totalPaginas}`;
 
-  const btnPrev = $("#btn-pag-prev");
-  const btnNext = $("#btn-pag-next");
+  const btnPrev = $("#btn-pag-ant") || $("#btn-pag-prev");
+  const btnNext = $("#btn-pag-prox") || $("#btn-pag-next");
   if (btnPrev) btnPrev.disabled = state.paginaAtual <= 1;
   if (btnNext) btnNext.disabled = state.paginaAtual >= totalPaginas;
 
-  const gridEl = $("#catalogo-grid");
-  const tableWrapEl = $("#catalogo-tabela-wrap");
-  const tbodyEl = $("#tbody-catalogo");
+  const gridEl = $("#lista-cards") || $("#catalogo-grid");
+  const tableWrapEl = $("#lista-tabela") || $("#catalogo-tabela-wrap");
+  const tbodyEl = $("#tabela-tbody") || $("#tbody-catalogo");
 
   if (!paginaItens.length) {
-    const vazioHtml = `
-      <div class="col-span-full rounded-2xl border border-slate-800 bg-slate-900/60 p-8 text-center text-slate-400">
-        Nenhum material corresponde ao filtro selecionado.
-      </div>`;
+    const vazioHtml = `<div class="empty-state">Nenhum material corresponde ao filtro selecionado.</div>`;
     if (gridEl) gridEl.innerHTML = vazioHtml;
     if (tbodyEl) {
-      tbodyEl.innerHTML = `<tr><td colspan="7" class="p-6 text-center text-slate-400">Nenhum material encontrado.</td></tr>`;
+      tbodyEl.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum material encontrado.</td></tr>`;
     }
     return;
   }
@@ -755,6 +824,52 @@ window.abrirDetalheMaterial = function (materialId) {
   if (!mat) return;
   const idAnterior = state.materialSelecionado?.id;
   state.materialSelecionado = mat;
+
+  const painelIndex = $("#painel-detalhe");
+  if (painelIndex) {
+    const preco = resumoPrecoMaterial(mat.id);
+    const cotsMat = state.indices.itensPorMaterialId.get(Number(mat.id)) || [];
+    const specsLista = [
+      mat.codigo ? `<strong>Código:</strong> ${escapeHtml(mat.codigo)}` : "",
+      `<strong>Unidade:</strong> ${escapeHtml(mat.unidade || "UN")}`,
+      `<strong>Categoria:</strong> ${escapeHtml(labelGrupoTecnico(mat.categoria || mat.grupo_tecnico))}`,
+      mat.material_fabricacao ? `<strong>Material:</strong> ${escapeHtml(mat.material_fabricacao)}` : "",
+      mat.dn ? `<strong>DN:</strong> ${escapeHtml(mat.dn)}` : "",
+      mat.pn ? `<strong>PN:</strong> ${escapeHtml(mat.pn)}` : "",
+      mat.fabricante ? `<strong>Fabricante:</strong> ${escapeHtml(mat.fabricante)}` : "",
+      `<strong>Status:</strong> ${escapeHtml(mat.status || "Em revisão")}`
+    ].filter(Boolean);
+
+    painelIndex.innerHTML = `
+      <div class="detalhe-header">
+        <span class="badge">${escapeHtml(mat.codigo || "SEM CÓDIGO")}</span>
+        <h3>${escapeHtml(mat.nome || mat.descricao || "Material")}</h3>
+        <p class="muted-text">${escapeHtml(mat.especificacao || mat.descricao_tecnica || mat.descricao || "")}</p>
+      </div>
+      <div class="detalhe-specs">
+        ${specsLista.map((s) => `<div class="spec-item">${s}</div>`).join("")}
+      </div>
+      <div class="detalhe-preco">
+        <div><span>Menor Preço</span><strong>${preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"}</strong></div>
+        <div><span>Melhor Fornecedor</span><strong>${escapeHtml(preco.melhorFornecedor)}</strong></div>
+      </div>
+      <div class="detalhe-cots">
+        <h4>Histórico de Cotações (${cotsMat.length})</h4>
+        ${
+          cotsMat.length
+            ? `<ul>${cotsMat
+                .map(
+                  (it) =>
+                    `<li><strong>${escapeHtml(it.fornecedor_nome || "—")}</strong>: ${formatBRL(
+                      it.valor_unitario ?? it.preco_unitario ?? 0
+                    )} (${escapeHtml(formatDateBR(it.data_emissao))})</li>`
+                )
+                .join("")}</ul>`
+            : `<p class="muted-text">Nenhuma cotação registrada para este material.</p>`
+        }
+      </div>
+    `;
+  }
 
   const painel = $("#painel-detalhe-material");
   if (painel) painel.classList.remove("hidden");
@@ -1398,7 +1513,7 @@ function ativarViewPrincipal(viewName) {
     btn.classList.toggle("text-amber-400", match);
   }
 
-  const secoes = $$("[id^='view-'], [id^='secao-'], .view-section, .page-section, main > section, main > div[id]");
+  const secoes = $$("[id^='view-'], [id^='secao-'], .view, .view-section, .page-section, main > section, main > div[id]");
   let encontrouSecao = false;
   let secaoAtiva = null;
 
@@ -1408,14 +1523,13 @@ function ativarViewPrincipal(viewName) {
     )
       .replace(/^view-/, "")
       .replace(/^secao-/, "");
-    const secTexto = normalizarTextoBusca(sec.textContent || "").slice(0, 240);
 
     const match =
       secId === limpo ||
-      (limpo === "catalogo" && (/catalogo|pesquisa/.test(secId) || (secId === "inicio" && !/anexos|backup|cotacoes|cadastros/.test(secTexto)))) ||
-      (limpo === "cadastros" && (/cadastros|materiais|fornecedores/.test(secId) || /materiais & fornecedores/.test(secTexto))) ||
-      (limpo === "cotacoes" && (/cotacoes|precos|comparativo/.test(secId) || /cotacoes & precos/.test(secTexto))) ||
-      (limpo === "anexos" && (/anexos|backup|importar|arquivos|ferramentas/.test(secId) || /anexos & backup|backup|importar base/.test(secTexto)));
+      (limpo === "catalogo" && (secId === "catalogo" || /catalogo|pesquisa/.test(secId))) ||
+      (limpo === "cadastros" && (secId === "cadastros" || /cadastros|materiais|fornecedores/.test(secId))) ||
+      (limpo === "cotacoes" && (secId === "cotacoes" || /cotacoes|precos|comparativo/.test(secId))) ||
+      (limpo === "anexos" && (/anexos|backup|importar|arquivos|ferramentas|placeholder/.test(secId)));
 
     if (match && !encontrouSecao) {
       encontrouSecao = true;
@@ -1425,9 +1539,18 @@ function ativarViewPrincipal(viewName) {
 
   for (const sec of secoes) {
     const mostrar = sec === secaoAtiva;
+    sec.classList.toggle("active", mostrar);
     sec.classList.toggle("hidden", !mostrar);
     if (sec.style) {
       sec.style.display = mostrar ? "" : "none";
+    }
+  }
+
+  if (secaoAtiva && secaoAtiva.id === "view-placeholder") {
+    const tituloEl = $("#placeholder-titulo", secaoAtiva);
+    if (tituloEl) {
+      tituloEl.textContent =
+        limpo === "anexos" ? "Anexos & Backup" : `Módulo ${limpo}`;
     }
   }
 
@@ -1435,6 +1558,7 @@ function ativarViewPrincipal(viewName) {
     const fallbackSec = $("#view-catalogo") || $("[id^='view-']") || $("main section") || $("main");
     if (fallbackSec) {
       secaoAtiva = fallbackSec;
+      secaoAtiva.classList.add("active");
       secaoAtiva.classList.remove("hidden");
       if (secaoAtiva.style) secaoAtiva.style.display = "";
     }
@@ -1594,13 +1718,17 @@ function bindEventos() {
   });
 
   const filtrosCatalogo = [
+    "#filtro-busca",
     "#busca-catalogo",
+    "#filtro-categoria",
     "#filtro-cat",
+    "#filtro-material",
     "#filtro-aplicacao",
     "#filtro-status",
     "#filtro-so-cotados",
     "#filtro-ordem",
-    "#ordem-catalogo"
+    "#ordem-catalogo",
+    "#filtro-tamanho"
   ];
   let buscaDebounceTimer = null;
   for (const sel of filtrosCatalogo) {
@@ -1623,8 +1751,11 @@ function bindEventos() {
   }
 
   $("#btn-limpar-filtros")?.addEventListener("click", () => {
+    if ($("#filtro-busca")) $("#filtro-busca").value = "";
     if ($("#busca-catalogo")) $("#busca-catalogo").value = "";
+    if ($("#filtro-categoria")) $("#filtro-categoria").value = "";
     if ($("#filtro-cat")) $("#filtro-cat").value = "";
+    if ($("#filtro-material")) $("#filtro-material").value = "";
     if ($("#filtro-aplicacao")) $("#filtro-aplicacao").value = "";
     if ($("#filtro-status")) $("#filtro-status").value = "";
     if ($("#filtro-so-cotados")) $("#filtro-so-cotados").checked = false;
@@ -1634,25 +1765,32 @@ function bindEventos() {
 
   $("#btn-modo-cards")?.addEventListener("click", () => {
     state.modoVisualizacao = "cards";
+    $("#btn-modo-cards")?.classList.add("active");
+    $("#btn-modo-tabela")?.classList.remove("active");
     renderCatalogo();
   });
 
   $("#btn-modo-tabela")?.addEventListener("click", () => {
     state.modoVisualizacao = "tabela";
+    $("#btn-modo-tabela")?.classList.add("active");
+    $("#btn-modo-cards")?.classList.remove("active");
     renderCatalogo();
   });
 
-  $("#btn-pag-prev")?.addEventListener("click", () => {
+  const irPagAnterior = () => {
     if (state.paginaAtual > 1) {
       state.paginaAtual -= 1;
       renderCatalogo();
     }
-  });
-
-  $("#btn-pag-next")?.addEventListener("click", () => {
+  };
+  const irPagProxima = () => {
     state.paginaAtual += 1;
     renderCatalogo();
-  });
+  };
+  $("#btn-pag-ant")?.addEventListener("click", irPagAnterior);
+  $("#btn-pag-prev")?.addEventListener("click", irPagAnterior);
+  $("#btn-pag-prox")?.addEventListener("click", irPagProxima);
+  $("#btn-pag-next")?.addEventListener("click", irPagProxima);
 
   $("#btn-exportar-csv")?.addEventListener("click", exportarCatalogoCsv);
 
