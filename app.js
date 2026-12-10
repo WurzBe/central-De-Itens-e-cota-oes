@@ -1401,31 +1401,53 @@ function ativarViewPrincipal(viewName) {
   const limpo = String(viewName)
     .replace(/^#/, "")
     .replace(/^view-/, "")
-    .replace(/^secao-/, "");
+    .replace(/^secao-/, "")
+    .toLowerCase();
   state.viewAtual = limpo;
 
   console.log("[Central] Alternando para view:", limpo);
 
-  const navBtns = $$("[data-view], [data-target], [data-section], .nav-btn, .menu-btn");
+  const navBtns = $$("[data-view], [data-target], [data-section], .nav-btn, .menu-btn, nav button, nav a, aside button, aside a");
   for (const btn of navBtns) {
     const alvoRaw =
       btn.getAttribute("data-view") ||
       btn.getAttribute("data-target") ||
       btn.getAttribute("data-section") ||
-      "";
-    const alvoLimpo = alvoRaw.replace(/^#/, "").replace(/^view-/, "").replace(/^secao-/, "");
-    const ativo = alvoLimpo === limpo;
-    btn.classList.toggle("active", ativo);
-    btn.classList.toggle("bg-slate-800", ativo);
-    btn.classList.toggle("text-amber-400", ativo);
+      normalizarTextoBusca(btn.textContent || "");
+    const alvoLimpo = alvoRaw
+      .replace(/^#/, "")
+      .replace(/^view-/, "")
+      .replace(/^secao-/, "")
+      .trim();
+
+    const match =
+      alvoLimpo === limpo ||
+      (limpo === "catalogo" && /catalogo|pesquisa/.test(alvoLimpo)) ||
+      (limpo === "cadastros" && /materiais|fornecedores|cadastros/.test(alvoLimpo)) ||
+      (limpo === "cotacoes" && /cotacoes|precos|comparativo/.test(alvoLimpo)) ||
+      (limpo === "anexos" && /anexos|backup|importar/.test(alvoLimpo));
+
+    btn.classList.toggle("active", match);
+    btn.classList.toggle("bg-slate-800", match);
+    btn.classList.toggle("text-amber-400", match);
   }
 
-  const secoes = $$("[id^='view-'], [id^='secao-'], .view-section, .page-section");
+  const secoes = $$("[id^='view-'], [id^='secao-'], .view-section, .page-section, main > section, main > div[id]");
   let encontrouSecao = false;
   let secaoAtiva = null;
+
   for (const sec of secoes) {
-    const secId = sec.id.replace(/^view-/, "").replace(/^secao-/, "");
-    const match = secId === limpo;
+    const secId = (sec.id || "")
+      .replace(/^view-/, "")
+      .replace(/^secao-/, "")
+      .toLowerCase();
+    const match =
+      secId === limpo ||
+      (limpo === "catalogo" && /catalogo|pesquisa/.test(secId)) ||
+      (limpo === "cadastros" && /cadastros|materiais|fornecedores/.test(secId)) ||
+      (limpo === "cotacoes" && /cotacoes|precos/.test(secId)) ||
+      (limpo === "anexos" && /anexos|backup/.test(secId));
+
     if (match) {
       encontrouSecao = true;
       secaoAtiva = sec;
@@ -1436,10 +1458,13 @@ function ativarViewPrincipal(viewName) {
     }
   }
 
-  if (!encontrouSecao && $("#view-catalogo")) {
-    secaoAtiva = $("#view-catalogo");
-    secaoAtiva.classList.remove("hidden");
-    secaoAtiva.style.display = "";
+  if (!encontrouSecao) {
+    const fallbackSec = $("#view-catalogo") || $("[id^='view-']") || $("main section") || $("main");
+    if (fallbackSec) {
+      secaoAtiva = fallbackSec;
+      secaoAtiva.classList.remove("hidden");
+      if (secaoAtiva.style) secaoAtiva.style.display = "";
+    }
   }
 
   if (secaoAtiva) {
@@ -1563,12 +1588,24 @@ function aplicarAutocompleteCampos() {
 
 function bindEventos() {
   document.addEventListener("click", (e) => {
-    const navEl = e.target.closest("[data-view], [data-target], [data-section]");
+    const navEl = e.target.closest(
+      "[data-view], [data-target], [data-section], nav button, nav a, aside button, aside a"
+    );
     if (navEl) {
-      const destino =
+      let destino =
         navEl.getAttribute("data-view") ||
         navEl.getAttribute("data-target") ||
-        navEl.getAttribute("data-section");
+        navEl.getAttribute("data-section") ||
+        "";
+
+      if (!destino) {
+        const txt = normalizarTextoBusca(navEl.textContent || "");
+        if (/catalogo|pesquisa/.test(txt)) destino = "catalogo";
+        else if (/materiais|fornecedores|cadastros/.test(txt)) destino = "cadastros";
+        else if (/cotacoes|precos|comparativo/.test(txt)) destino = "cotacoes";
+        else if (/anexos|backup|importar/.test(txt)) destino = "anexos";
+      }
+
       if (destino) {
         e.preventDefault();
         ativarViewPrincipal(destino);
