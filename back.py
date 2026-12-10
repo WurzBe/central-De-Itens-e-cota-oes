@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import requests
 from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -54,7 +54,7 @@ SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_SHEETS = bool(APPS_SCRIPT_URL)
 IS_POSTGRES = bool(DATABASE_URL) and not IS_SHEETS
 
-app = FastAPI(title="Central de Cotações API", version="3.3.0")
+app = FastAPI(title="Central de Cotações API", version="3.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -70,6 +70,10 @@ app.add_middleware(
 # ============================================================================
 @app.middleware("http")
 async def verificar_autenticacao(request: Request, call_next):
+    # Permite healthcheck sem autenticação para monitores como UptimeRobot
+    if request.url.path == "/api/health":
+        return await call_next(request)
+
     if APP_USER and APP_PASS:
         auth_header = request.headers.get("Authorization", "")
         autenticado = False
@@ -97,7 +101,7 @@ async def verificar_autenticacao(request: Request, call_next):
 # ============================================================================
 _SHEETS_LOCK = threading.Lock()
 _SHEETS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
-_CACHE_TTL_SECONDS = 8.0
+_CACHE_TTL_SECONDS = 12.0
 
 
 def _sheets_call(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -898,9 +902,7 @@ def extrair_texto_pdf(pdf_bytes: bytes) -> Tuple[str, List[List[str]], str]:
                     if t_layout.strip():
                         textos.append(f"--- PÁG {idx} ---\n{t_layout}")
 
-                    # Estratégia 1: Tabelas com bordas tradicionais
                     tabelas_pag = page.extract_tables() or []
-                    # Estratégia 2: Tabelas sem bordas verticais (baseadas em alinhamento de texto)
                     if not tabelas_pag:
                         tabelas_pag = page.extract_tables(
                             table_settings={
@@ -1153,7 +1155,6 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
             if col_prazo is not None and col_prazo < len(row_clean) and row_clean[col_prazo]:
                 prazo_val = row_clean[col_prazo].strip() or None
 
-            # Continuação de descrição em linha seguinte (quando a tabela quebra em 2 linhas sem valores)
             if v_unit <= 0 and v_total <= 0 and itens and len(desc_val) > 3:
                 itens[-1]["descricao"] = f"{itens[-1]['descricao']} {desc_val}".strip()
                 continue
@@ -1186,13 +1187,7 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
 
 
 def _parsear_linhas_tabulares_layout(linhas: List[str], prazo_geral: Optional[str], texto_completo: str) -> List[Dict[str, Any]]:
-    """
-    Parser complementar para PDFs que mantêm layout de colunas via espaços (layout=True),
-    mas não foram capturados pelo extrator de tabelas geométricas.
-    Ex: '01   TUBO PVC DEFOFO DN 150MM   10,00   M   125,50   1.255,00'
-    """
     itens: List[Dict[str, Any]] = []
-    # Regex para capturar linha tabular com 2 valores monetários no final (Unitário + Total)
     padrao_linha_preco = re.compile(
         r"^(?:0?\d{1,3}\s+)?(.{5,140}?)\s+(\d+(?:[.,]\d+)?)\s+(UN|UND|UNID|PC|PÇ|M|MT|MTS|KG|L|LT|CX|CJ|JG|RL|TB|BR|PAR)\s+(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})\s+(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})",
         re.IGNORECASE,
@@ -1326,14 +1321,11 @@ def parsear_cotacao_texto(texto: str, tabelas: Optional[List[List[str]]] = None)
                 prazo_geral = f"{m_pr2.group(1)} dias"
                 break
 
-    # 1ª tentativa: tabelas detectadas pelo pdfplumber (com ou sem bordas)
     itens_finais = _parsear_tabelas_genericas(tabelas or [], texto_completo=texto)
 
-    # 2ª tentativa: linhas tabulares alinhadas por espaço no texto extraído
     if not itens_finais:
         itens_finais = _parsear_linhas_tabulares_layout(linhas, prazo_geral, texto)
 
-    # 3ª tentativa: blocos sequenciais de texto livre
     if not itens_finais:
         blocos: List[Dict[str, Any]] = []
         bloco_atual: Optional[Dict[str, Any]] = None
@@ -1471,732 +1463,293 @@ def parsear_cotacao_texto(texto: str, tabelas: Optional[List[List[str]]] = None)
     }
 
 
+def _tokens_relevantes(texto: str) -> Set[str]:
+    limpo = re.sub(r"[^a-z0-9à-ÿ\s]", " ", (texto or "").lower())
+    return {w for w in limpo.split() if len(w) > 2}
+
+
 def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List[Dict[str, Any]]) -> None:
     for item in itens:
-        desc_low = (item.get("descricao") or "").lower()
-        grupo_item = item.get("grupo_tecnico") or classificar_grupo_tecnico(desc_low)
-        item["grupo_tecnico"] = grupo_item
-
-        palavras_item = set(re.findall(r"[a-z0-9]{3,}", desc_low))
-        if not palavras_item:
-            item["material_id"] = None
-            item["bloqueio_tecnico"] = False
-            continue
-
-        melhor_id = None
+        desc_tokens = _tokens_relevantes(item.get("descricao", ""))
+        melhor_mat = None
         melhor_score = 0.0
-        grupo_incompativel = False
 
         for m in materiais:
-            nome_m = str(m.get("nome") or m.get("descricao") or "").lower()
-            spec_m = str(m.get("especificacao") or "").lower()
-            alvo = f"{nome_m} {spec_m}".strip()
-            grupo_m = m.get("grupo_tecnico") or classificar_grupo_tecnico(alvo)
-
-            matches = sum(1 for p in palavras_item if p in alvo)
-            score = matches / len(palavras_item)
-
-            if grupo_item and grupo_m and grupo_item != grupo_m and score >= 0.35:
-                grupo_incompativel = True
+            mat_texto = f"{m.get('codigo') or ''} {m.get('nome') or ''} {m.get('descricao') or ''} {m.get('especificacao') or ''}"
+            mat_tokens = _tokens_relevantes(mat_texto)
+            if not mat_tokens or not desc_tokens:
                 continue
-
-            if score > melhor_score and score >= 0.45:
+            inter = len(desc_tokens & mat_tokens)
+            score = inter / max(len(desc_tokens), 1)
+            if score > melhor_score:
                 melhor_score = score
-                melhor_id = m.get("id")
+                melhor_mat = m
 
-        item["material_id"] = melhor_id
-        item["bloqueio_tecnico"] = grupo_incompativel and melhor_id is None
-        item["alerta"] = bool(
-            item.get("alerta")
-            or (float(item.get("valor_total") or 0.0) <= 0 and float(item.get("valor_unitario") or 0.0) <= 0)
-            or item["bloqueio_tecnico"]
-        )
+        if melhor_mat and melhor_score >= 0.45:
+            item["material_id"] = int(melhor_mat["id"])
+            item["sugestao_material_nome"] = f"{melhor_mat.get('codigo') or ''} - {melhor_mat.get('nome') or melhor_mat.get('descricao') or ''}".strip(" -")
+            item["sugestao_score"] = round(melhor_score, 2)
 
 
 def _verificar_duplicidade(
     conn,
     hash_arquivo: Optional[str],
     numero: Optional[str],
-    fornecedor: Optional[str],
+    fornecedor_nome: Optional[str],
 ) -> Tuple[bool, Optional[str]]:
     if IS_SHEETS:
         cots = _sheets_get_all("cotacoes")
-        if hash_arquivo:
-            for r in cots:
-                if str(r.get("hash_arquivo") or "") == str(hash_arquivo) or str(r.get("arquivo_hash") or "") == str(hash_arquivo):
-                    num_ex = r.get("numero") or r.get("processo") or "sem número"
-                    return True, f"Ficheiro já importado na cotação #{r.get('id')} ({num_ex})."
-        if numero and fornecedor:
-            num_clean = numero.strip().lower()
-            forn_clean = fornecedor.strip().lower()
-            for r in cots:
-                num_r = str(r.get("numero") or r.get("processo") or "").strip().lower()
-                forn_r = str(r.get("fornecedor_nome") or "").strip().lower()
-                if num_r == num_clean and forn_r == forn_clean:
-                    return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{num_r}' (ID #{r.get('id')})."
+        for c in cots:
+            if hash_arquivo and str(c.get("hash_arquivo") or "").strip() == hash_arquivo.strip():
+                return True, f"Este mesmo ficheiro PDF já foi importado anteriormente (Cotação #{c.get('id')})."
+            if numero and fornecedor_nome:
+                num_c = str(c.get("numero") or c.get("processo") or "").strip().lower()
+                forn_c = str(c.get("fornecedor_nome") or "").strip().lower()
+                if num_c == numero.strip().lower() and forn_c == fornecedor_nome.strip().lower():
+                    return True, f"Já existe a cotação '{numero}' para o fornecedor '{fornecedor_nome}'."
         return False, None
 
     cur = conn.cursor()
     cols = _get_table_columns(conn, "cotacoes")
+    if hash_arquivo and "hash_arquivo" in cols:
+        cur.execute(_sql("SELECT id FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"), (hash_arquivo,))
+        row = cur.fetchone()
+        if row:
+            return True, f"Este mesmo ficheiro PDF já foi importado anteriormente (Cotação #{_row_id(row)})."
 
-    if hash_arquivo:
-        if "hash_arquivo" in cols:
-            cur.execute(_sql("SELECT id, numero, processo, fornecedor_nome FROM cotacoes WHERE hash_arquivo = ? LIMIT 1"), (hash_arquivo,))
-            rows = _rows_to_dicts(cur, cur.fetchall())
-            if rows:
-                r = rows[0]
-                num_ex = r.get("numero") or r.get("processo") or "sem número"
-                return True, f"Ficheiro já importado na cotação #{r['id']} ({num_ex})."
-
-    if numero and fornecedor and "fornecedor_nome" in cols:
-        num_col = "numero" if "numero" in cols else ("processo" if "processo" in cols else None)
-        if num_col:
-            cur.execute(
-                _sql(
-                    f"""
-                    SELECT id, {num_col} AS num_ref, fornecedor_nome
-                    FROM cotacoes
-                    WHERE LOWER(TRIM({num_col})) = LOWER(TRIM(?))
-                      AND LOWER(TRIM(fornecedor_nome)) = LOWER(TRIM(?))
-                    LIMIT 1
-                    """
-                ),
-                (numero, fornecedor),
-            )
-            rows = _rows_to_dicts(cur, cur.fetchall())
-            if rows:
-                r = rows[0]
-                return True, f"Já existe cotação de '{r.get('fornecedor_nome')}' com número '{r.get('num_ref')}' (ID #{r['id']})."
+    if numero and fornecedor_nome and "numero" in cols and "fornecedor_nome" in cols:
+        cur.execute(
+            _sql("SELECT id FROM cotacoes WHERE LOWER(TRIM(numero)) = LOWER(TRIM(?)) AND LOWER(TRIM(fornecedor_nome)) = LOWER(TRIM(?)) LIMIT 1"),
+            (numero, fornecedor_nome),
+        )
+        row = cur.fetchone()
+        if row:
+            return True, f"Já existe a cotação '{numero}' para o fornecedor '{fornecedor_nome}'."
 
     return False, None
 
 
-# ============================================================================
-# ROTAS DE BACKUP E RESTAURAÇÃO
-# ============================================================================
-@app.get("/api/backup/exportar")
-def exportar_backup():
+def _carregar_contexto_cotacoes(conn) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
     if IS_SHEETS:
-        materiais = [_normalizar_material(r) for r in _sheets_get_all("materiais", force_refresh=True)]
-        fornecedores = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores", force_refresh=True)]
-        vinculos = _sheets_get_all("material_fornecedor_vinculos", force_refresh=True)
-        cotacoes = _sheets_get_all("cotacoes", force_refresh=True)
-        cotacao_itens = _sheets_get_all("cotacao_itens", force_refresh=True)
-
-        payload = {
-            "versao": "3.3.0-sheets",
-            "exportado_em": _now_iso(),
-            "materiais": materiais,
-            "fornecedores": fornecedores,
-            "vinculos": vinculos,
-            "cotacoes": cotacoes,
-            "cotacao_itens": cotacao_itens,
-        }
-        return JSONResponse(
-            content=payload,
-            headers={"Content-Disposition": f'attachment; filename="backup_central_{_today_str()}.json"'},
-        )
-
-    conn = _get_conn()
-    try:
+        mats = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
+        forns = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
+        cots_raw = _sheets_get_all("cotacoes")
+        itens_raw = _sheets_get_all("cotacao_itens")
+    else:
         cur = conn.cursor()
-        cur.execute("SELECT * FROM materiais ORDER BY id ASC")
-        materiais = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+        cur.execute("SELECT * FROM materiais")
+        mats = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
 
-        cur.execute("SELECT * FROM fornecedores ORDER BY id ASC")
-        fornecedores = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+        cur.execute("SELECT * FROM fornecedores")
+        forns = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
 
-        cur.execute("SELECT * FROM material_fornecedor_vinculos ORDER BY id ASC")
-        vinculos = _rows_to_dicts(cur, cur.fetchall())
-
-        cur.execute("SELECT * FROM cotacoes ORDER BY id ASC")
-        cotacoes = _rows_to_dicts(cur, cur.fetchall())
+        cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
+        cots_raw = _rows_to_dicts(cur, cur.fetchall())
 
         cur.execute("SELECT * FROM cotacao_itens ORDER BY id ASC")
-        cotacao_itens = _rows_to_dicts(cur, cur.fetchall())
+        itens_raw = _rows_to_dicts(cur, cur.fetchall())
 
-        payload = {
-            "versao": "3.3.0",
-            "exportado_em": _now_iso(),
+    mat_map = {int(m["id"]): m for m in mats if m.get("id") not in (None, "")}
+    forn_map = {int(f["id"]): f for f in forns if f.get("id") not in (None, "")}
+
+    cots_temp: Dict[int, Dict[str, Any]] = {}
+    for c in cots_raw:
+        if c.get("id") not in (None, ""):
+            cots_temp[int(c["id"])] = _normalizar_cotacao(c)
+
+    itens_norm = [_normalizar_item_cotacao(it, mat_map, forn_map, cots_temp) for it in itens_raw]
+    itens_por_cotacao: Dict[int, List[Dict[str, Any]]] = {}
+    for it in itens_norm:
+        cid = it.get("cotacao_id")
+        if cid not in (None, ""):
+            itens_por_cotacao.setdefault(int(cid), []).append(it)
+
+    cotacoes_finais: List[Dict[str, Any]] = []
+    for c in cots_raw:
+        cid = int(c["id"]) if c.get("id") not in (None, "") else 0
+        c_itens = itens_por_cotacao.get(cid, [])
+        cot_norm = _normalizar_cotacao(c, c_itens)
+        cot_norm["qtd_itens"] = len(c_itens)
+        cotacoes_finais.append(cot_norm)
+
+    cotacoes_finais.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+    return cotacoes_finais, itens_norm, mat_map, forn_map
+
+
+# ============================================================================
+# ROTAS DE SAÚDE E BOOTSTRAP ÚNICO (OTIMIZAÇÃO DE LATÊNCIA)
+# ============================================================================
+@app.get("/api/health")
+def health_check():
+    return {"ok": True, "ts": _now_iso()}
+
+
+@app.get("/api/bootstrap")
+def obter_bootstrap():
+    """
+    Retorna todo o estado inicial em uma única chamada HTTP para reduzir
+    drasticamente a latência de rede (Oregon <-> Brasil <-> Google Sheets).
+    """
+    conn = _get_conn()
+    try:
+        if IS_SHEETS:
+            materiais = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
+            materiais.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+
+            fornecedores = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
+            fornecedores.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+
+            vinculos_raw = _sheets_get_all("material_fornecedor_vinculos")
+            mat_map = {int(m["id"]): m for m in materiais if m.get("id") not in (None, "")}
+            forn_map = {int(f["id"]): f for f in fornecedores if f.get("id") not in (None, "")}
+
+            vinculos: List[Dict[str, Any]] = []
+            for v in vinculos_raw:
+                m = mat_map.get(int(v["material_id"])) if v.get("material_id") not in (None, "") else None
+                f = forn_map.get(int(v["fornecedor_id"])) if v.get("fornecedor_id") not in (None, "") else None
+                item = dict(v)
+                item["material_codigo"] = m.get("codigo") if m else None
+                item["material_nome"] = (m.get("nome") or m.get("descricao")) if m else None
+                item["fornecedor_nome"] = (f.get("razao_social") or f.get("nome")) if f else None
+                vinculos.append(item)
+            vinculos.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+        else:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM materiais ORDER BY id DESC")
+            materiais = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+
+            cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
+            fornecedores = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+
+            cur.execute(
+                """
+                SELECT
+                    v.id,
+                    v.material_id,
+                    v.fornecedor_id,
+                    v.tipo_relacao,
+                    v.fabricante_ofertado,
+                    v.data_interacao,
+                    v.criado_em,
+                    m.codigo AS material_codigo,
+                    COALESCE(NULLIF(m.nome, ''), m.descricao) AS material_nome,
+                    COALESCE(NULLIF(f.razao_social, ''), f.nome) AS fornecedor_nome
+                FROM material_fornecedor_vinculos v
+                LEFT JOIN materiais m ON m.id = v.material_id
+                LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
+                ORDER BY v.id DESC
+                """
+            )
+            vinculos = _rows_to_dicts(cur, cur.fetchall())
+
+        cotacoes, comparativo, _, _ = _carregar_contexto_cotacoes(conn)
+        comparativo_ord = sorted(
+            comparativo,
+            key=lambda x: (float(x.get("valor_unitario") or 0.0), -int(x.get("id") or 0)),
+        )
+
+        return {
             "materiais": materiais,
             "fornecedores": fornecedores,
             "vinculos": vinculos,
             "cotacoes": cotacoes,
-            "cotacao_itens": cotacao_itens,
+            "comparativo": comparativo_ord,
         }
-        return JSONResponse(
-            content=payload,
-            headers={"Content-Disposition": f'attachment; filename="backup_central_{_today_str()}.json"'},
-        )
     finally:
-        conn.close()
-
-
-@app.post("/api/backup/restaurar")
-def restaurar_backup(payload: BackupPayloadIn):
-    if IS_SHEETS:
-        try:
-            if payload.substituir_existentes:
-                _sheets_replace_all("materiais", payload.materiais)
-                _sheets_replace_all("fornecedores", payload.fornecedores)
-                _sheets_replace_all("material_fornecedor_vinculos", payload.vinculos)
-                _sheets_replace_all("cotacoes", payload.cotacoes)
-                _sheets_replace_all("cotacao_itens", payload.cotacao_itens)
-            else:
-                for m in payload.materiais:
-                    m_copy = dict(m)
-                    m_copy.pop("id", None)
-                    _sheets_insert("materiais", m_copy)
-                for f in payload.fornecedores:
-                    f_copy = dict(f)
-                    f_copy.pop("id", None)
-                    _sheets_insert("fornecedores", f_copy)
-                for v in payload.vinculos:
-                    v_copy = dict(v)
-                    v_copy.pop("id", None)
-                    _sheets_insert("material_fornecedor_vinculos", v_copy)
-                for c in payload.cotacoes:
-                    c_copy = dict(c)
-                    c_copy.pop("id", None)
-                    _sheets_insert("cotacoes", c_copy)
-                for it in payload.cotacao_itens:
-                    it_copy = dict(it)
-                    it_copy.pop("id", None)
-                    _sheets_insert("cotacao_itens", it_copy)
-
-            return {
-                "ok": True,
-                "materiais": len(payload.materiais),
-                "fornecedores": len(payload.fornecedores),
-                "vinculos": len(payload.vinculos),
-                "cotacoes": len(payload.cotacoes),
-                "cotacao_itens": len(payload.cotacao_itens),
-            }
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Erro ao restaurar backup no Google Sheets: {exc}") from exc
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        if payload.substituir_existentes:
-            cur.execute("DELETE FROM cotacao_itens")
-            cur.execute("DELETE FROM cotacoes")
-            cur.execute("DELETE FROM material_fornecedor_vinculos")
-            cur.execute("DELETE FROM fornecedores")
-            cur.execute("DELETE FROM materiais")
-
-        mat_id_map: Dict[int, int] = {}
-        forn_id_map: Dict[int, int] = {}
-        cot_id_map: Dict[int, int] = {}
-
-        for m in payload.materiais:
-            old_id = m.get("id")
-            novo_id = _insert_dynamic(conn, "materiais", m, return_id=True)
-            if old_id is not None and novo_id is not None:
-                mat_id_map[int(old_id)] = int(novo_id)
-
-        for f in payload.fornecedores:
-            old_id = f.get("id")
-            novo_id = _insert_dynamic(conn, "fornecedores", f, return_id=True)
-            if old_id is not None and novo_id is not None:
-                forn_id_map[int(old_id)] = int(novo_id)
-
-        for v in payload.vinculos:
-            v_copy = dict(v)
-            if v_copy.get("material_id") is not None:
-                v_copy["material_id"] = mat_id_map.get(int(v_copy["material_id"]), v_copy["material_id"])
-            if v_copy.get("fornecedor_id") is not None:
-                v_copy["fornecedor_id"] = forn_id_map.get(int(v_copy["fornecedor_id"]), v_copy["fornecedor_id"])
-            _insert_dynamic(conn, "material_fornecedor_vinculos", v_copy, return_id=False)
-
-        for c in payload.cotacoes:
-            old_id = c.get("id")
-            c_copy = dict(c)
-            if c_copy.get("fornecedor_id") is not None:
-                c_copy["fornecedor_id"] = forn_id_map.get(int(c_copy["fornecedor_id"]), c_copy["fornecedor_id"])
-            novo_id = _insert_dynamic(conn, "cotacoes", c_copy, return_id=True)
-            if old_id is not None and novo_id is not None:
-                cot_id_map[int(old_id)] = int(novo_id)
-
-        for it in payload.cotacao_itens:
-            it_copy = dict(it)
-            if it_copy.get("cotacao_id") is not None:
-                it_copy["cotacao_id"] = cot_id_map.get(int(it_copy["cotacao_id"]), it_copy["cotacao_id"])
-            if it_copy.get("material_id") is not None:
-                it_copy["material_id"] = mat_id_map.get(int(it_copy["material_id"]), it_copy["material_id"])
-            if it_copy.get("fornecedor_id") is not None:
-                it_copy["fornecedor_id"] = forn_id_map.get(int(it_copy["fornecedor_id"]), it_copy["fornecedor_id"])
-            _insert_dynamic(conn, "cotacao_itens", it_copy, return_id=False)
-
-        conn.commit()
-        return {
-            "ok": True,
-            "materiais": len(payload.materiais),
-            "fornecedores": len(payload.fornecedores),
-            "vinculos": len(payload.vinculos),
-            "cotacoes": len(payload.cotacoes),
-            "cotacao_itens": len(payload.cotacao_itens),
-        }
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao restaurar backup: {exc}") from exc
-    finally:
-        conn.close()
+        if conn:
+            conn.close()
 
 
 # ============================================================================
 # ROTAS DE MATERIAIS
 # ============================================================================
 @app.get("/api/materiais")
-def listar_materiais(q: Optional[str] = None):
+def listar_materiais():
     if IS_SHEETS:
-        rows = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
-        if q and q.strip():
-            termo = q.strip().lower()
-            campos = ["codigo", "nome", "descricao", "especificacao", "categoria", "grupo_tecnico", "aplicacao", "dn", "fabricante"]
-            rows = [
-                r for r in rows
-                if any(termo in str(r.get(c) or "").lower() for c in campos)
-            ]
-        rows.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-        return rows
+        mats = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
+        mats.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+        return mats
 
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cols = _get_table_columns(conn, "materiais")
-        if q and q.strip():
-            like = f"%{q.strip()}%"
-            op = "ILIKE" if IS_POSTGRES else "LIKE"
-            campos = [
-                c
-                for c in ["codigo", "nome", "descricao", "especificacao", "categoria", "grupo_tecnico", "aplicacao", "dn", "fabricante"]
-                if c in cols
-            ]
-            where_sql = " OR ".join([f"{c} {op} ?" for c in campos])
-            cur.execute(_sql(f"SELECT * FROM materiais WHERE {where_sql} ORDER BY id DESC"), tuple([like] * len(campos)))
-        else:
-            cur.execute("SELECT * FROM materiais ORDER BY id DESC")
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return [_normalizar_material(r) for r in rows]
+        cur.execute("SELECT * FROM materiais ORDER BY id DESC")
+        return [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
     finally:
         conn.close()
 
 
 @app.post("/api/materiais")
 def criar_material(payload: MaterialIn):
-    texto_nome = (payload.nome or payload.descricao or "").strip()
-    if not texto_nome:
-        raise HTTPException(status_code=400, detail="Informe o nome ou descrição do material.")
+    nome_final = (payload.nome or payload.descricao or "").strip()
+    if not nome_final:
+        raise HTTPException(status_code=400, detail="Descrição/nome do material é obrigatório.")
 
-    grupo = payload.grupo_tecnico or payload.categoria or classificar_grupo_tecnico(
-        f"{texto_nome} {payload.especificacao or ''} {payload.descricao_tecnica or ''}"
+    grupo_final = payload.grupo_tecnico or payload.categoria or classificar_grupo_tecnico(nome_final)
+    aplicacao_final = (payload.aplicacao or "").strip() or _detectar_aplicacao_texto(
+        f"{nome_final} {payload.especificacao or ''} {payload.descricao_tecnica or ''} {grupo_final or ''}"
     )
-    cat = payload.categoria or payload.grupo_tecnico or grupo
-    aplic = (payload.aplicacao or "").strip() or _detectar_aplicacao_texto(
-        f"{texto_nome} {payload.especificacao or ''} {payload.descricao_tecnica or ''} {cat or ''}"
-    )
-    agora = _now_iso()
 
-    dados_mat = {
-        "codigo": (payload.codigo or "").strip() or None,
-        "nome": texto_nome,
-        "descricao": (payload.descricao or texto_nome).strip(),
-        "unidade": (payload.unidade or "UN").strip() or "UN",
-        "categoria": cat,
-        "grupo_tecnico": grupo,
-        "especificacao": (payload.especificacao or "").strip() or None,
-        "dn": (payload.dn or "").strip() or None,
-        "pn": (payload.pn or "").strip() or None,
-        "de": (payload.de or "").strip() or None,
-        "fabricante": (payload.fabricante or "").strip() or None,
-        "modelo": (payload.modelo or "").strip() or None,
-        "material_fabricacao": (payload.material_fabricacao or "").strip() or None,
-        "tipo_conexao": (payload.tipo_conexao or "").strip() or None,
-        "acionamento": (payload.acionamento or "").strip() or None,
-        "aplicacao": aplic,
-        "descricao_tecnica": (payload.descricao_tecnica or "").strip() or None,
-        "status": (payload.status or "Em revisão").strip() or "Em revisão",
-        "criado_em": agora,
+    dados = {
+        "codigo": payload.codigo,
+        "nome": nome_final,
+        "descricao": nome_final,
+        "unidade": payload.unidade or "UN",
+        "categoria": grupo_final,
+        "grupo_tecnico": grupo_final,
+        "especificacao": payload.especificacao,
+        "dn": payload.dn,
+        "pn": payload.pn,
+        "de": payload.de,
+        "fabricante": payload.fabricante,
+        "modelo": payload.modelo,
+        "material_fabricacao": payload.material_fabricacao,
+        "tipo_conexao": payload.tipo_conexao,
+        "acionamento": payload.acionamento,
+        "aplicacao": aplicacao_final,
+        "descricao_tecnica": payload.descricao_tecnica,
+        "status": payload.status or "Em revisão",
+        "criado_em": _now_iso(),
     }
 
     if IS_SHEETS:
-        novo_id = _sheets_insert("materiais", dados_mat)
-        dados_mat["id"] = novo_id
-        return _normalizar_material(dados_mat)
+        new_id = _sheets_insert("materiais", dados)
+        return {"ok": True, "id": new_id}
 
     conn = _get_conn()
     try:
-        novo_id = _insert_dynamic(conn, "materiais", dados_mat, return_id=True)
+        new_id = _insert_dynamic(conn, "materiais", dados, return_id=True)
         conn.commit()
-        cur = conn.cursor()
-        cur.execute(_sql("SELECT * FROM materiais WHERE id = ?"), (novo_id,))
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return _normalizar_material(rows[0]) if rows else {"id": novo_id, "nome": texto_nome, "descricao": texto_nome}
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao criar material: {exc}") from exc
+        return {"ok": True, "id": new_id}
     finally:
         conn.close()
 
 
 @app.put("/api/materiais/{material_id}")
-def atualizar_material(material_id: int, payload: MaterialIn):
-    texto_nome = (payload.nome or payload.descricao or "").strip()
-    if not texto_nome:
-        raise HTTPException(status_code=400, detail="Informe o nome ou descrição do material.")
+def atualizar_material(material_id: int, payload: Dict[str, Any] = Body(...)):
+    if not payload:
+        raise HTTPException(status_code=400, detail="Nenhum campo enviado para atualização.")
+
+    dados_atualizados = dict(payload)
+    if "nome" in dados_atualizados and dados_atualizados["nome"]:
+        dados_atualizados["descricao"] = dados_atualizados["nome"]
+    elif "descricao" in dados_atualizados and dados_atualizados["descricao"]:
+        dados_atualizados["nome"] = dados_atualizados["descricao"]
+
+    if "grupo_tecnico" in dados_atualizados and dados_atualizados["grupo_tecnico"]:
+        dados_atualizados["categoria"] = dados_atualizados["grupo_tecnico"]
+    elif "categoria" in dados_atualizados and dados_atualizados["categoria"]:
+        dados_atualizados["grupo_tecnico"] = dados_atualizados["categoria"]
 
     if IS_SHEETS:
-        mats = _sheets_get_all("materiais")
-        atual = next((m for m in mats if int(m.get("id") or 0) == int(material_id)), None)
-        if not atual:
-            raise HTTPException(status_code=404, detail="Material não encontrado.")
-
-        grupo = payload.grupo_tecnico or payload.categoria or atual.get("grupo_tecnico") or classificar_grupo_tecnico(
-            f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''}"
-        )
-        cat = payload.categoria or payload.grupo_tecnico or atual.get("categoria") or grupo
-        aplic = (
-            payload.aplicacao
-            if payload.aplicacao is not None
-            else (
-                atual.get("aplicacao")
-                or _detectar_aplicacao_texto(
-                    f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''} {atual.get('descricao_tecnica') or ''}"
-                )
-            )
-        )
-
-        novos_dados = {
-            "codigo": (payload.codigo or "").strip() or atual.get("codigo"),
-            "nome": texto_nome,
-            "descricao": (payload.descricao or texto_nome).strip(),
-            "unidade": (payload.unidade or "").strip() or atual.get("unidade") or "UN",
-            "categoria": cat,
-            "grupo_tecnico": grupo,
-            "especificacao": payload.especificacao if payload.especificacao is not None else atual.get("especificacao"),
-            "dn": payload.dn if payload.dn is not None else atual.get("dn"),
-            "pn": payload.pn if payload.pn is not None else atual.get("pn"),
-            "de": payload.de if payload.de is not None else atual.get("de"),
-            "fabricante": payload.fabricante if payload.fabricante is not None else atual.get("fabricante"),
-            "modelo": payload.modelo if payload.modelo is not None else atual.get("modelo"),
-            "material_fabricacao": (
-                payload.material_fabricacao if payload.material_fabricacao is not None else atual.get("material_fabricacao")
-            ),
-            "tipo_conexao": payload.tipo_conexao if payload.tipo_conexao is not None else atual.get("tipo_conexao"),
-            "acionamento": payload.acionamento if payload.acionamento is not None else atual.get("acionamento"),
-            "aplicacao": aplic,
-            "descricao_tecnica": (
-                payload.descricao_tecnica if payload.descricao_tecnica is not None else atual.get("descricao_tecnica")
-            ),
-            "status": (payload.status or "").strip() or atual.get("status") or "Em revisão",
-        }
-        _sheets_update("materiais", material_id, novos_dados)
-        atualizado = dict(atual)
-        atualizado.update(novos_dados)
-        return _normalizar_material(atualizado)
+        _sheets_update("materiais", material_id, dados_atualizados)
+        return {"ok": True, "id": material_id}
 
     conn = _get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(_sql("SELECT * FROM materiais WHERE id = ?"), (material_id,))
-        atual_rows = _rows_to_dicts(cur, cur.fetchall())
-        if not atual_rows:
-            raise HTTPException(status_code=404, detail="Material não encontrado.")
-        atual = atual_rows[0]
-
-        grupo = payload.grupo_tecnico or payload.categoria or atual.get("grupo_tecnico") or classificar_grupo_tecnico(
-            f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''}"
-        )
-        cat = payload.categoria or payload.grupo_tecnico or atual.get("categoria") or grupo
-        aplic = (
-            payload.aplicacao
-            if payload.aplicacao is not None
-            else (
-                atual.get("aplicacao")
-                or _detectar_aplicacao_texto(
-                    f"{texto_nome} {payload.especificacao or atual.get('especificacao') or ''} {atual.get('descricao_tecnica') or ''}"
-                )
-            )
-        )
-
-        _update_dynamic(
-            conn,
-            "materiais",
-            material_id,
-            {
-                "codigo": (payload.codigo or "").strip() or atual.get("codigo"),
-                "nome": texto_nome,
-                "descricao": (payload.descricao or texto_nome).strip(),
-                "unidade": (payload.unidade or "").strip() or atual.get("unidade") or "UN",
-                "categoria": cat,
-                "grupo_tecnico": grupo,
-                "especificacao": payload.especificacao if payload.especificacao is not None else atual.get("especificacao"),
-                "dn": payload.dn if payload.dn is not None else atual.get("dn"),
-                "pn": payload.pn if payload.pn is not None else atual.get("pn"),
-                "de": payload.de if payload.de is not None else atual.get("de"),
-                "fabricante": payload.fabricante if payload.fabricante is not None else atual.get("fabricante"),
-                "modelo": payload.modelo if payload.modelo is not None else atual.get("modelo"),
-                "material_fabricacao": (
-                    payload.material_fabricacao if payload.material_fabricacao is not None else atual.get("material_fabricacao")
-                ),
-                "tipo_conexao": payload.tipo_conexao if payload.tipo_conexao is not None else atual.get("tipo_conexao"),
-                "acionamento": payload.acionamento if payload.acionamento is not None else atual.get("acionamento"),
-                "aplicacao": aplic,
-                "descricao_tecnica": (
-                    payload.descricao_tecnica if payload.descricao_tecnica is not None else atual.get("descricao_tecnica")
-                ),
-                "status": (payload.status or "").strip() or atual.get("status") or "Em revisão",
-            },
-        )
+        _update_dynamic(conn, "materiais", material_id, dados_atualizados)
         conn.commit()
-        cur.execute(_sql("SELECT * FROM materiais WHERE id = ?"), (material_id,))
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return _normalizar_material(rows[0]) if rows else {"id": material_id, "nome": texto_nome}
-    except HTTPException:
-        conn.rollback()
-        raise
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao atualizar material: {exc}") from exc
-    finally:
-        conn.close()
-
-
-@app.post("/api/gestao/materiais/importar-base-json")
-async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]] = Body(default=None)):
-    body = payload
-    if body is None:
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-
-    if isinstance(body, list):
-        itens_raw = body
-        atualizar_existentes = False
-    elif isinstance(body, dict):
-        itens_raw = (
-            body.get("itens")
-            or body.get("items")
-            or body.get("dados")
-            or body.get("registros")
-            or body.get("linhas")
-            or body.get("materiais")
-            or []
-        )
-        atualizar_existentes = bool(
-            body.get("atualizar_existentes")
-            or body.get("atualizar")
-            or body.get("overwrite")
-            or False
-        )
-    else:
-        itens_raw = []
-        atualizar_existentes = False
-
-    if not itens_raw or not isinstance(itens_raw, list):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Payload inválido para importar base. Chaves recebidas: {list(body.keys()) if isinstance(body, dict) else type(body).__name__}",
-        )
-
-    if IS_SHEETS:
-        existentes = _sheets_get_all("materiais", force_refresh=True)
-        por_cod = {str(m.get("codigo") or "").strip().upper(): m for m in existentes if str(m.get("codigo") or "").strip()}
-        por_nome = {str(m.get("nome") or m.get("descricao") or "").strip().lower(): m for m in existentes if str(m.get("nome") or m.get("descricao") or "").strip()}
-
-        agora = _now_iso()
-        inseridos = 0
-        atualizados = 0
-
-        for item in itens_raw:
-            if not isinstance(item, dict):
-                continue
-            nome_final = str(
-                item.get("nome") or item.get("descricao") or item.get("descrição") or item.get("material") or item.get("item") or ""
-            ).strip()
-            if not nome_final:
-                continue
-
-            codigo_final = str(item.get("codigo") or item.get("código") or item.get("cod") or "").strip() or None
-            unidade_final = str(item.get("unidade") or item.get("unid") or item.get("un") or "UN").strip() or "UN"
-            spec_final = str(item.get("especificacao") or item.get("especificação") or item.get("specs") or item.get("detalhes") or "").strip() or None
-            grupo_final = str(item.get("grupo_tecnico") or item.get("grupo") or item.get("categoria") or "").strip() or classificar_grupo_tecnico(f"{nome_final} {spec_final or ''}")
-            cat_final = str(item.get("categoria") or grupo_final or "").strip() or None
-            aplic_final = str(item.get("aplicacao") or "").strip() or _detectar_aplicacao_texto(f"{nome_final} {spec_final or ''} {cat_final or ''}")
-
-            achado = None
-            if codigo_final and codigo_final.upper() in por_cod:
-                achado = por_cod[codigo_final.upper()]
-            elif nome_final.lower() in por_nome:
-                achado = por_nome[nome_final.lower()]
-
-            if achado:
-                if atualizar_existentes:
-                    _sheets_update("materiais", achado["id"], {
-                        "nome": nome_final,
-                        "descricao": nome_final,
-                        "unidade": unidade_final,
-                        "categoria": cat_final,
-                        "grupo_tecnico": grupo_final,
-                        "aplicacao": aplic_final,
-                        "especificacao": spec_final,
-                    })
-                    atualizados += 1
-            else:
-                novo_reg = {
-                    "codigo": codigo_final,
-                    "nome": nome_final,
-                    "descricao": nome_final,
-                    "unidade": unidade_final,
-                    "categoria": cat_final,
-                    "grupo_tecnico": grupo_final,
-                    "aplicacao": aplic_final,
-                    "especificacao": spec_final,
-                    "dn": str(item.get("dn") or "").strip() or None,
-                    "pn": str(item.get("pn") or "").strip() or None,
-                    "fabricante": str(item.get("fabricante") or "").strip() or None,
-                    "status": "Em revisão",
-                    "criado_em": agora,
-                }
-                novo_id = _sheets_insert("materiais", novo_reg)
-                novo_reg["id"] = novo_id
-                if codigo_final:
-                    por_cod[codigo_final.upper()] = novo_reg
-                por_nome[nome_final.lower()] = novo_reg
-                inseridos += 1
-
-        return {
-            "ok": True,
-            "inseridos": inseridos,
-            "atualizados": atualizados,
-            "total_processados": inseridos + atualizados,
-        }
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        agora = _now_iso()
-        inseridos = 0
-        atualizados = 0
-
-        for item in itens_raw:
-            if not isinstance(item, dict):
-                continue
-
-            nome_final = str(
-                item.get("nome")
-                or item.get("descricao")
-                or item.get("descrição")
-                or item.get("material")
-                or item.get("item")
-                or ""
-            ).strip()
-            if not nome_final:
-                continue
-
-            codigo_final = (
-                str(
-                    item.get("codigo")
-                    or item.get("código")
-                    or item.get("cod")
-                    or ""
-                ).strip()
-                or None
-            )
-            unidade_final = str(item.get("unidade") or item.get("unid") or item.get("un") or "UN").strip() or "UN"
-            spec_final = (
-                str(
-                    item.get("especificacao")
-                    or item.get("especificação")
-                    or item.get("specs")
-                    or item.get("detalhes")
-                    or ""
-                ).strip()
-                or None
-            )
-            grupo_final = (
-                str(item.get("grupo_tecnico") or item.get("grupo") or item.get("categoria") or "").strip()
-                or classificar_grupo_tecnico(f"{nome_final} {spec_final or ''}")
-            )
-            cat_final = str(item.get("categoria") or grupo_final or "").strip() or None
-            aplic_final = str(item.get("aplicacao") or "").strip() or _detectar_aplicacao_texto(
-                f"{nome_final} {spec_final or ''} {cat_final or ''}"
-            )
-
-            existente = None
-            if codigo_final:
-                cur.execute(
-                    _sql("SELECT id FROM materiais WHERE UPPER(TRIM(codigo)) = UPPER(TRIM(?)) LIMIT 1"),
-                    (codigo_final,),
-                )
-                row = cur.fetchone()
-                if row:
-                    existente = _row_id(row)
-
-            if not existente:
-                cur.execute(
-                    _sql("SELECT id FROM materiais WHERE LOWER(TRIM(COALESCE(nome, descricao))) = LOWER(TRIM(?)) LIMIT 1"),
-                    (nome_final,),
-                )
-                row = cur.fetchone()
-                if row:
-                    existente = _row_id(row)
-
-            if existente:
-                if atualizar_existentes:
-                    _update_dynamic(
-                        conn,
-                        "materiais",
-                        existente,
-                        {
-                            "nome": nome_final,
-                            "descricao": nome_final,
-                            "unidade": unidade_final,
-                            "categoria": cat_final,
-                            "grupo_tecnico": grupo_final,
-                            "aplicacao": aplic_final,
-                            "especificacao": spec_final,
-                        },
-                    )
-                    atualizados += 1
-            else:
-                _insert_dynamic(
-                    conn,
-                    "materiais",
-                    {
-                        "codigo": codigo_final,
-                        "nome": nome_final,
-                        "descricao": nome_final,
-                        "unidade": unidade_final,
-                        "categoria": cat_final,
-                        "grupo_tecnico": grupo_final,
-                        "aplicacao": aplic_final,
-                        "especificacao": spec_final,
-                        "dn": str(item.get("dn") or "").strip() or None,
-                        "pn": str(item.get("pn") or "").strip() or None,
-                        "fabricante": str(item.get("fabricante") or "").strip() or None,
-                        "status": "Em revisão",
-                        "criado_em": agora,
-                    },
-                    return_id=False,
-                )
-                inseridos += 1
-
-        conn.commit()
-        return {
-            "ok": True,
-            "inseridos": inseridos,
-            "atualizados": atualizados,
-            "total_processados": inseridos + atualizados,
-        }
-    except HTTPException:
-        conn.rollback()
-        raise
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao importar base de itens: {exc}") from exc
+        return {"ok": True, "id": material_id}
     finally:
         conn.close()
 
@@ -2204,14 +1757,12 @@ async def importar_base_json(request: Request, payload: Optional[Dict[str, Any]]
 @app.delete("/api/materiais/{material_id}")
 def excluir_material(material_id: int):
     if IS_SHEETS:
-        _sheets_delete("material_fornecedor_vinculos", "material_id", material_id)
         _sheets_delete("materiais", "id", material_id)
         return {"ok": True, "id": material_id}
 
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cur.execute(_sql("DELETE FROM material_fornecedor_vinculos WHERE material_id = ?"), (material_id,))
         cur.execute(_sql("DELETE FROM materiais WHERE id = ?"), (material_id,))
         conn.commit()
         return {"ok": True, "id": material_id}
@@ -2223,139 +1774,70 @@ def excluir_material(material_id: int):
 # ROTAS DE FORNECEDORES
 # ============================================================================
 @app.get("/api/fornecedores")
-def listar_fornecedores(q: Optional[str] = None):
+def listar_fornecedores():
     if IS_SHEETS:
-        rows = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
-        if q and q.strip():
-            termo = q.strip().lower()
-            campos = ["nome", "razao_social", "nome_fantasia", "cnpj", "email", "telefone"]
-            rows = [r for r in rows if any(termo in str(r.get(c) or "").lower() for c in campos)]
-        rows.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-        return rows
+        forns = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
+        forns.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+        return forns
 
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cols = _get_table_columns(conn, "fornecedores")
-        if q and q.strip():
-            like = f"%{q.strip()}%"
-            op = "ILIKE" if IS_POSTGRES else "LIKE"
-            campos = [c for c in ["nome", "razao_social", "nome_fantasia", "cnpj", "email", "telefone"] if c in cols]
-            where_sql = " OR ".join([f"{c} {op} ?" for c in campos])
-            cur.execute(_sql(f"SELECT * FROM fornecedores WHERE {where_sql} ORDER BY id DESC"), tuple([like] * len(campos)))
-        else:
-            cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return [_normalizar_fornecedor(r) for r in rows]
+        cur.execute("SELECT * FROM fornecedores ORDER BY id DESC")
+        return [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
     finally:
         conn.close()
 
 
 @app.post("/api/fornecedores")
 def criar_fornecedor(payload: FornecedorIn):
-    razao_val = (payload.razao_social or payload.nome or payload.nome_fantasia or "").strip()
-    if not razao_val:
-        raise HTTPException(status_code=400, detail="Informe a razão social ou nome do fornecedor.")
+    nome_final = (payload.razao_social or payload.nome or payload.nome_fantasia or "").strip()
+    if not nome_final:
+        raise HTTPException(status_code=400, detail="Nome / Razão Social do fornecedor é obrigatório.")
 
-    nome_val = (payload.nome or razao_val).strip()
-    agora = _now_iso()
-    dados_forn = {
-        "nome": nome_val,
-        "razao_social": razao_val,
-        "nome_fantasia": (payload.nome_fantasia or "").strip() or None,
-        "cnpj": (payload.cnpj or "").strip() or None,
-        "contato": (payload.contato or "").strip() or None,
-        "email": (payload.email or "").strip() or None,
-        "telefone": (payload.telefone or "").strip() or None,
-        "site": (payload.site or "").strip() or None,
-        "observacoes": (payload.observacoes or "").strip() or None,
-        "criado_em": agora,
+    dados = {
+        "nome": nome_final,
+        "razao_social": nome_final,
+        "nome_fantasia": payload.nome_fantasia,
+        "cnpj": payload.cnpj,
+        "contato": payload.contato,
+        "email": payload.email,
+        "telefone": payload.telefone,
+        "site": payload.site,
+        "observacoes": payload.observacoes,
+        "criado_em": _now_iso(),
     }
 
     if IS_SHEETS:
-        novo_id = _sheets_insert("fornecedores", dados_forn)
-        dados_forn["id"] = novo_id
-        return _normalizar_fornecedor(dados_forn)
+        new_id = _sheets_insert("fornecedores", dados)
+        return {"ok": True, "id": new_id}
 
     conn = _get_conn()
     try:
-        novo_id = _insert_dynamic(conn, "fornecedores", dados_forn, return_id=True)
+        new_id = _insert_dynamic(conn, "fornecedores", dados, return_id=True)
         conn.commit()
-        cur = conn.cursor()
-        cur.execute(_sql("SELECT * FROM fornecedores WHERE id = ?"), (novo_id,))
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return _normalizar_fornecedor(rows[0]) if rows else {"id": novo_id, "nome": nome_val, "razao_social": razao_val}
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao criar fornecedor: {exc}") from exc
+        return {"ok": True, "id": new_id}
     finally:
         conn.close()
 
 
 @app.put("/api/fornecedores/{fornecedor_id}")
-def atualizar_fornecedor(fornecedor_id: int, payload: FornecedorIn):
-    razao_val = (payload.razao_social or payload.nome or payload.nome_fantasia or "").strip()
-    if not razao_val:
-        raise HTTPException(status_code=400, detail="Informe o nome ou razão social do fornecedor.")
+def atualizar_fornecedor(fornecedor_id: int, payload: Dict[str, Any] = Body(...)):
+    dados = dict(payload)
+    if "razao_social" in dados and dados["razao_social"]:
+        dados["nome"] = dados["razao_social"]
+    elif "nome" in dados and dados["nome"]:
+        dados["razao_social"] = dados["nome"]
 
     if IS_SHEETS:
-        forns = _sheets_get_all("fornecedores")
-        atual = next((f for f in forns if int(f.get("id") or 0) == int(fornecedor_id)), None)
-        if not atual:
-            raise HTTPException(status_code=404, detail="Fornecedor não encontrado.")
-        nome_val = (payload.nome or razao_val).strip()
-        novos = {
-            "nome": nome_val,
-            "razao_social": razao_val,
-            "nome_fantasia": payload.nome_fantasia if payload.nome_fantasia is not None else atual.get("nome_fantasia"),
-            "cnpj": payload.cnpj if payload.cnpj is not None else atual.get("cnpj"),
-            "contato": payload.contato if payload.contato is not None else atual.get("contato"),
-            "email": payload.email if payload.email is not None else atual.get("email"),
-            "telefone": payload.telefone if payload.telefone is not None else atual.get("telefone"),
-            "site": payload.site if payload.site is not None else atual.get("site"),
-            "observacoes": payload.observacoes if payload.observacoes is not None else atual.get("observacoes"),
-        }
-        _sheets_update("fornecedores", fornecedor_id, novos)
-        atualizado = dict(atual)
-        atualizado.update(novos)
-        return _normalizar_fornecedor(atualizado)
+        _sheets_update("fornecedores", fornecedor_id, dados)
+        return {"ok": True, "id": fornecedor_id}
 
     conn = _get_conn()
     try:
-        cur = conn.cursor()
-        cur.execute(_sql("SELECT * FROM fornecedores WHERE id = ?"), (fornecedor_id,))
-        atual_rows = _rows_to_dicts(cur, cur.fetchall())
-        if not atual_rows:
-            raise HTTPException(status_code=404, detail="Fornecedor não encontrado.")
-        atual = atual_rows[0]
-
-        nome_val = (payload.nome or razao_val).strip()
-        _update_dynamic(
-            conn,
-            "fornecedores",
-            fornecedor_id,
-            {
-                "nome": nome_val,
-                "razao_social": razao_val,
-                "nome_fantasia": payload.nome_fantasia if payload.nome_fantasia is not None else atual.get("nome_fantasia"),
-                "cnpj": payload.cnpj if payload.cnpj is not None else atual.get("cnpj"),
-                "contato": payload.contato if payload.contato is not None else atual.get("contato"),
-                "email": payload.email if payload.email is not None else atual.get("email"),
-                "telefone": payload.telefone if payload.telefone is not None else atual.get("telefone"),
-                "site": payload.site if payload.site is not None else atual.get("site"),
-                "observacoes": payload.observacoes if payload.observacoes is not None else atual.get("observacoes"),
-            },
-        )
+        _update_dynamic(conn, "fornecedores", fornecedor_id, dados)
         conn.commit()
-        cur.execute(_sql("SELECT * FROM fornecedores WHERE id = ?"), (fornecedor_id,))
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return _normalizar_fornecedor(rows[0]) if rows else {"id": fornecedor_id, "nome": nome_val}
-    except HTTPException:
-        conn.rollback()
-        raise
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao atualizar fornecedor: {exc}") from exc
+        return {"ok": True, "id": fornecedor_id}
     finally:
         conn.close()
 
@@ -2363,14 +1845,12 @@ def atualizar_fornecedor(fornecedor_id: int, payload: FornecedorIn):
 @app.delete("/api/fornecedores/{fornecedor_id}")
 def excluir_fornecedor(fornecedor_id: int):
     if IS_SHEETS:
-        _sheets_delete("material_fornecedor_vinculos", "fornecedor_id", fornecedor_id)
         _sheets_delete("fornecedores", "id", fornecedor_id)
         return {"ok": True, "id": fornecedor_id}
 
     conn = _get_conn()
     try:
         cur = conn.cursor()
-        cur.execute(_sql("DELETE FROM material_fornecedor_vinculos WHERE fornecedor_id = ?"), (fornecedor_id,))
         cur.execute(_sql("DELETE FROM fornecedores WHERE id = ?"), (fornecedor_id,))
         conn.commit()
         return {"ok": True, "id": fornecedor_id}
@@ -2379,16 +1859,16 @@ def excluir_fornecedor(fornecedor_id: int):
 
 
 # ============================================================================
-# ROTAS DE VÍNCULOS MATERIAL x FORNECEDOR
+# ROTAS DE VÍNCULOS MATERIAL <-> FORNECEDOR
 # ============================================================================
 @app.get("/api/vinculos")
 def listar_vinculos():
     if IS_SHEETS:
-        vinculos = _sheets_get_all("material_fornecedor_vinculos")
-        mats = {int(m["id"]): _normalizar_material(m) for m in _sheets_get_all("materiais") if m.get("id") not in (None, "")}
-        forns = {int(f["id"]): _normalizar_fornecedor(f) for f in _sheets_get_all("fornecedores") if f.get("id") not in (None, "")}
+        vincs = _sheets_get_all("material_fornecedor_vinculos")
+        mats = {int(m["id"]): m for m in _sheets_get_all("materiais") if m.get("id") not in (None, "")}
+        forns = {int(f["id"]): f for f in _sheets_get_all("fornecedores") if f.get("id") not in (None, "")}
         saida: List[Dict[str, Any]] = []
-        for v in vinculos:
+        for v in vincs:
             m = mats.get(int(v["material_id"])) if v.get("material_id") not in (None, "") else None
             f = forns.get(int(v["fornecedor_id"])) if v.get("fornecedor_id") not in (None, "") else None
             item = dict(v)
@@ -2428,61 +1908,24 @@ def listar_vinculos():
 
 @app.post("/api/vinculos")
 def criar_vinculo(payload: VinculoIn):
-    agora = _now_iso()
-    data_int = (payload.data_interacao or "").strip() or _today_str()
-    dados_v = {
+    dados = {
         "material_id": payload.material_id,
         "fornecedor_id": payload.fornecedor_id,
-        "tipo_relacao": (payload.tipo_relacao or "").strip() or None,
-        "fabricante_ofertado": (payload.fabricante_ofertado or "").strip() or None,
-        "data_interacao": data_int,
-        "criado_em": agora,
+        "tipo_relacao": payload.tipo_relacao or "Fornecedor",
+        "fabricante_ofertado": payload.fabricante_ofertado,
+        "data_interacao": payload.data_interacao or _today_str(),
+        "criado_em": _now_iso(),
     }
 
     if IS_SHEETS:
-        novo_id = _sheets_insert("material_fornecedor_vinculos", dados_v)
-        mats = {int(m["id"]): _normalizar_material(m) for m in _sheets_get_all("materiais") if m.get("id") not in (None, "")}
-        forns = {int(f["id"]): _normalizar_fornecedor(f) for f in _sheets_get_all("fornecedores") if f.get("id") not in (None, "")}
-        m = mats.get(int(payload.material_id))
-        f = forns.get(int(payload.fornecedor_id))
-        dados_v["id"] = novo_id
-        dados_v["material_codigo"] = m.get("codigo") if m else None
-        dados_v["material_nome"] = (m.get("nome") or m.get("descricao")) if m else None
-        dados_v["fornecedor_nome"] = (f.get("razao_social") or f.get("nome")) if f else None
-        return dados_v
+        new_id = _sheets_insert("material_fornecedor_vinculos", dados)
+        return {"ok": True, "id": new_id}
 
     conn = _get_conn()
     try:
-        novo_id = _insert_dynamic(conn, "material_fornecedor_vinculos", dados_v, return_id=True)
+        new_id = _insert_dynamic(conn, "material_fornecedor_vinculos", dados, return_id=True)
         conn.commit()
-        cur = conn.cursor()
-        cur.execute(
-            _sql(
-                """
-                SELECT
-                    v.id,
-                    v.material_id,
-                    v.fornecedor_id,
-                    v.tipo_relacao,
-                    v.fabricante_ofertado,
-                    v.data_interacao,
-                    v.criado_em,
-                    m.codigo AS material_codigo,
-                    COALESCE(NULLIF(m.nome, ''), m.descricao) AS material_nome,
-                    COALESCE(NULLIF(f.razao_social, ''), f.nome) AS fornecedor_nome
-                FROM material_fornecedor_vinculos v
-                LEFT JOIN materiais m ON m.id = v.material_id
-                LEFT JOIN fornecedores f ON f.id = v.fornecedor_id
-                WHERE v.id = ?
-                """
-            ),
-            (novo_id,),
-        )
-        rows = _rows_to_dicts(cur, cur.fetchall())
-        return rows[0] if rows else {"ok": True, "id": novo_id}
-    except Exception as exc:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao criar vínculo: {exc}") from exc
+        return {"ok": True, "id": new_id}
     finally:
         conn.close()
 
@@ -2504,86 +1947,29 @@ def excluir_vinculo(vinculo_id: int):
 
 
 # ============================================================================
-# ROTAS DE COTAÇÕES, PDF PREVIEW E COMPARATIVO
+# ROTAS DE COTAÇÕES, COMPARATIVO E IMPORTAÇÃO (PDF / JSON)
 # ============================================================================
-def _carregar_contexto_cotacoes(
-    conn,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
-    if IS_SHEETS:
-        mats = [_normalizar_material(r) for r in _sheets_get_all("materiais")]
-        mat_map = {int(m["id"]): m for m in mats if m.get("id") not in (None, "")}
-
-        forns = [_normalizar_fornecedor(r) for r in _sheets_get_all("fornecedores")]
-        forn_map = {int(f["id"]): f for f in forns if f.get("id") not in (None, "")}
-
-        cots_raw = _sheets_get_all("cotacoes")
-        cots_raw.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
-
-        itens_raw = _sheets_get_all("cotacao_itens")
-        itens_raw.sort(key=lambda x: int(x.get("id") or 0))
-    else:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM materiais")
-        mats = [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
-        mat_map = {int(m["id"]): m for m in mats if m.get("id") is not None}
-
-        cur.execute("SELECT * FROM fornecedores")
-        forns = [_normalizar_fornecedor(r) for r in _rows_to_dicts(cur, cur.fetchall())]
-        forn_map = {int(f["id"]): f for f in forns if f.get("id") is not None}
-
-        cur.execute("SELECT * FROM cotacoes ORDER BY id DESC")
-        cots_raw = _rows_to_dicts(cur, cur.fetchall())
-
-        cur.execute("SELECT * FROM cotacao_itens ORDER BY id ASC")
-        itens_raw = _rows_to_dicts(cur, cur.fetchall())
-
-    cot_base_map = {int(c["id"]): dict(c) for c in cots_raw if c.get("id") not in (None, "")}
-    itens_norm = [_normalizar_item_cotacao(it, mat_map, forn_map, cot_base_map) for it in itens_raw]
-
-    itens_por_cot: Dict[int, List[Dict[str, Any]]] = {}
-    for it in itens_norm:
-        cid = it.get("cotacao_id")
-        if cid not in (None, ""):
-            itens_por_cot.setdefault(int(cid), []).append(it)
-
-    cots_norm: List[Dict[str, Any]] = []
-    cot_norm_map: Dict[int, Dict[str, Any]] = {}
-    for c in cots_raw:
-        if c.get("id") in (None, ""):
-            continue
-        cid = int(c["id"])
-        cn = _normalizar_cotacao(c, itens_por_cot.get(cid, []))
-        cots_norm.append(cn)
-        cot_norm_map[cid] = cn
-
-    itens_finais = [_normalizar_item_cotacao(it, mat_map, forn_map, cot_norm_map) for it in itens_raw]
-    return cots_norm, itens_finais, mat_map, forn_map
-
-
 @app.get("/api/cotacoes")
 def listar_cotacoes():
     conn = _get_conn()
     try:
-        cots_norm, _, _, _ = _carregar_contexto_cotacoes(conn)
-        return cots_norm
+        cotacoes, _, _, _ = _carregar_contexto_cotacoes(conn)
+        return cotacoes
     finally:
         if conn:
             conn.close()
 
 
 @app.get("/api/cotacoes/{cotacao_id}")
-def obter_cotacao_detalhe(cotacao_id: int):
+def detalhar_cotacao(cotacao_id: int):
     conn = _get_conn()
     try:
-        cots_norm, itens_finais, _, _ = _carregar_contexto_cotacoes(conn)
-        cot = next((c for c in cots_norm if int(c["id"]) == int(cotacao_id)), None)
-        if not cot:
+        cotacoes, itens, _, _ = _carregar_contexto_cotacoes(conn)
+        cot_obj = next((c for c in cotacoes if int(c.get("id") or 0) == int(cotacao_id)), None)
+        if not cot_obj:
             raise HTTPException(status_code=404, detail="Cotação não encontrada.")
-        itens = [it for it in itens_finais if it.get("cotacao_id") not in (None, "") and int(it["cotacao_id"]) == int(cotacao_id)]
-        return {
-            "cotacao": cot,
-            "itens": itens,
-        }
+        c_itens = [it for it in itens if int(it.get("cotacao_id") or 0) == int(cotacao_id)]
+        return {"cotacao": cot_obj, "itens": c_itens}
     finally:
         if conn:
             conn.close()
@@ -3056,6 +2442,95 @@ def importar_cotacao_json(payload: ImportarCotacaoJsonIn):
     except Exception as exc:
         conn.rollback()
         raise HTTPException(status_code=500, detail=f"Erro ao importar cotação: {exc}") from exc
+    finally:
+        conn.close()
+
+
+# ============================================================================
+# ROTAS DE BACKUP E RESTAURAÇÃO COMPLETA
+# ============================================================================
+@app.get("/api/backup/export")
+def exportar_backup():
+    conn = _get_conn()
+    try:
+        if IS_SHEETS:
+            return {
+                "exportado_em": _now_iso(),
+                "materiais": _sheets_get_all("materiais"),
+                "fornecedores": _sheets_get_all("fornecedores"),
+                "vinculos": _sheets_get_all("material_fornecedor_vinculos"),
+                "cotacoes": _sheets_get_all("cotacoes"),
+                "cotacao_itens": _sheets_get_all("cotacao_itens"),
+            }
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM materiais")
+        mats = _rows_to_dicts(cur, cur.fetchall())
+        cur.execute("SELECT * FROM fornecedores")
+        forns = _rows_to_dicts(cur, cur.fetchall())
+        cur.execute("SELECT * FROM material_fornecedor_vinculos")
+        vincs = _rows_to_dicts(cur, cur.fetchall())
+        cur.execute("SELECT * FROM cotacoes")
+        cots = _rows_to_dicts(cur, cur.fetchall())
+        cur.execute("SELECT * FROM cotacao_itens")
+        itens = _rows_to_dicts(cur, cur.fetchall())
+        return {
+            "exportado_em": _now_iso(),
+            "materiais": mats,
+            "fornecedores": forns,
+            "vinculos": vincs,
+            "cotacoes": cots,
+            "cotacao_itens": itens,
+        }
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.post("/api/backup/import")
+def importar_backup(payload: BackupPayloadIn):
+    if IS_SHEETS:
+        if payload.substituir_existentes:
+            _sheets_replace_all("materiais", payload.materiais)
+            _sheets_replace_all("fornecedores", payload.fornecedores)
+            _sheets_replace_all("material_fornecedor_vinculos", payload.vinculos)
+            _sheets_replace_all("cotacoes", payload.cotacoes)
+            _sheets_replace_all("cotacao_itens", payload.cotacao_itens)
+        else:
+            for m in payload.materiais:
+                _sheets_insert("materiais", m, assign_id=True)
+            for f in payload.fornecedores:
+                _sheets_insert("fornecedores", f, assign_id=True)
+            for v in payload.vinculos:
+                _sheets_insert("material_fornecedor_vinculos", v, assign_id=True)
+            for c in payload.cotacoes:
+                _sheets_insert("cotacoes", c, assign_id=True)
+            for it in payload.cotacao_itens:
+                _sheets_insert("cotacao_itens", it, assign_id=True)
+        return {"ok": True}
+
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        if payload.substituir_existentes:
+            cur.execute("DELETE FROM cotacao_itens")
+            cur.execute("DELETE FROM cotacoes")
+            cur.execute("DELETE FROM material_fornecedor_vinculos")
+            cur.execute("DELETE FROM fornecedores")
+            cur.execute("DELETE FROM materiais")
+
+        for m in payload.materiais:
+            _insert_dynamic(conn, "materiais", m, return_id=False)
+        for f in payload.fornecedores:
+            _insert_dynamic(conn, "fornecedores", f, return_id=False)
+        for v in payload.vinculos:
+            _insert_dynamic(conn, "material_fornecedor_vinculos", v, return_id=False)
+        for c in payload.cotacoes:
+            _insert_dynamic(conn, "cotacoes", c, return_id=False)
+        for it in payload.cotacao_itens:
+            _insert_dynamic(conn, "cotacao_itens", it, return_id=False)
+
+        conn.commit()
+        return {"ok": True}
     finally:
         conn.close()
 
