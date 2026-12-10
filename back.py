@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
-from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -41,6 +41,11 @@ except ImportError:
     pdfium = None
     Image = None
     pytesseract = None
+
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
 
 BASE_DIR = Path(__file__).resolve().parent
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "").strip()
@@ -1768,6 +1773,170 @@ def excluir_material(material_id: int):
         return {"ok": True, "id": material_id}
     finally:
         conn.close()
+
+
+def _parse_bool_form(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "sim", "yes", "on")
+
+
+@app.post("/api/materiais/importar")
+@app.post("/api/importar/base-itens")
+async def importar_base_itens(
+    file: UploadFile = File(...),
+    aba: str = Form("Base de itens"),
+    nome_aba: str = Form(""),
+    atualizar_existentes: str = Form("true"),
+):
+    if openpyxl is None:
+        raise HTTPException(status_code=500, detail="Biblioteca openpyxl não instalada no servidor.")
+
+    conteudo = await file.read()
+    if not conteudo:
+        raise HTTPException(status_code=400, detail="Arquivo de planilha vazio.")
+
+    wb = openpyxl.load_workbook(io.BytesIO(conteudo), data_only=True)
+    aba_alvo = (nome_aba or aba or "Base de itens").strip()
+    if aba_alvo in wb.sheetnames:
+        ws = wb[aba_alvo]
+    else:
+        ws = wb[wb.sheetnames[0]]
+
+    linhas = list(ws.iter_rows(values_only=True))
+    if not linhas:
+        raise HTTPException(status_code=400, detail="Planilha vazia.")
+
+    header_idx = 0
+    col_cod = -1
+    col_desc = -1
+    col_un = -1
+    col_cat = -1
+    col_aplic = -1
+    col_fab = -1
+    col_status = -1
+    col_spec = -1
+
+    for idx_r, row in enumerate(linhas[:15]):
+        row_low = [str(c or "").strip().lower() for c in row]
+        for idx_c, cell in enumerate(row_low):
+            if col_cod == -1 and any(k in cell for k in ("código", "codigo", "caj", "cod")):
+                col_cod = idx_c
+            elif col_desc == -1 and any(k in cell for k in ("descri", "material", "nome", "item")):
+                col_desc = idx_c
+            elif col_un == -1 and cell in ("un", "und", "unid", "unidade"):
+                col_un = idx_c
+            elif col_cat == -1 and any(k in cell for k in ("categoria", "grupo", "classe", "família", "familia")):
+                col_cat = idx_c
+            elif col_aplic == -1 and any(k in cell for k in ("aplicação", "aplicacao", "sistema", "uso")):
+                col_aplic = idx_c
+            elif col_fab == -1 and any(k in cell for k in ("fabricante", "marca")):
+                col_fab = idx_c
+            elif col_status == -1 and "status" in cell:
+                col_status = idx_c
+            elif col_spec == -1 and any(k in cell for k in ("especifica", "detalhe", "técnica", "tecnica", "obs")):
+                col_spec = idx_c
+
+        if col_desc != -1:
+            header_idx = idx_r
+            break
+
+    if col_desc == -1:
+        col_cod = 0
+        col_desc = 1
+
+    atualizar = _parse_bool_form(atualizar_existentes)
+    agora = _now_iso()
+    inseridos = 0
+    atualizados = 0
+
+    if IS_SHEETS:
+        existentes = _sheets_get_all("materiais", force_refresh=True)
+    else:
+        conn = _get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM materiais")
+        existentes = _rows_to_dicts(cur, cur.fetchall())
+
+    por_codigo: Dict[str, Dict[str, Any]] = {}
+    por_nome: Dict[str, Dict[str, Any]] = {}
+    for m in existentes:
+        c = str(m.get("codigo") or "").strip().lower()
+        n = str(m.get("nome") or m.get("descricao") or "").strip().lower()
+        if c:
+            por_codigo[c] = m
+        if n:
+            por_nome[n] = m
+
+    try:
+        for row in linhas[header_idx + 1 :]:
+            if not row or not any(row):
+                continue
+            desc = str(row[col_desc] or "").strip() if col_desc < len(row) else ""
+            if not desc or desc.lower() in ("descrição", "descricao", "total"):
+                continue
+
+            cod = str(row[col_cod] or "").strip() if (col_cod >= 0 and col_cod < len(row)) else ""
+            un = str(row[col_un] or "UN").strip() if (col_un >= 0 and col_un < len(row)) else "UN"
+            cat = str(row[col_cat] or "").strip() if (col_cat >= 0 and col_cat < len(row)) else ""
+            aplic = str(row[col_aplic] or "").strip() if (col_aplic >= 0 and col_aplic < len(row)) else ""
+            fab = str(row[col_fab] or "").strip() if (col_fab >= 0 and col_fab < len(row)) else ""
+            spec = str(row[col_spec] or "").strip() if (col_spec >= 0 and col_spec < len(row)) else ""
+            st_raw = str(row[col_status] or "").strip() if (col_status >= 0 and col_status < len(row)) else ""
+
+            specs_auto = extrair_especificacoes_tecnicas(f"{desc} {spec}")
+            grupo_auto = cat or classificar_grupo_tecnico(desc)
+            aplic_auto = aplic or _detectar_aplicacao_texto(f"{desc} {spec} {cat}")
+            status_final = "Validado" if "valid" in st_raw.lower() else (st_raw or "Em revisão")
+
+            existente = None
+            if cod and cod.lower() in por_codigo:
+                existente = por_codigo[cod.lower()]
+            elif desc.lower() in por_nome:
+                existente = por_nome[desc.lower()]
+
+            dados_mat = {
+                "codigo": cod or (existente.get("codigo") if existente else None),
+                "nome": desc,
+                "descricao": desc,
+                "unidade": un or "UN",
+                "categoria": grupo_auto,
+                "grupo_tecnico": grupo_auto,
+                "aplicacao": aplic_auto,
+                "especificacao": spec or None,
+                "dn": specs_auto.get("dn"),
+                "pn": specs_auto.get("pn"),
+                "de": specs_auto.get("de"),
+                "fabricante": fab or specs_auto.get("fabricante"),
+                "modelo": specs_auto.get("modelo"),
+                "status": status_final,
+            }
+
+            if existente:
+                if atualizar:
+                    if IS_SHEETS:
+                        _sheets_update("materiais", existente["id"], dados_mat)
+                    else:
+                        _update_dynamic(conn, "materiais", existente["id"], dados_mat)
+                    atualizados += 1
+            else:
+                dados_mat["criado_em"] = agora
+                if IS_SHEETS:
+                    new_id = _sheets_insert("materiais", dados_mat)
+                    dados_mat["id"] = new_id
+                else:
+                    new_id = _insert_dynamic(conn, "materiais", dados_mat, return_id=True)
+                    dados_mat["id"] = new_id
+                if cod:
+                    por_codigo[cod.lower()] = dados_mat
+                por_nome[desc.lower()] = dados_mat
+                inseridos += 1
+
+        if not IS_SHEETS:
+            conn.commit()
+    finally:
+        if not IS_SHEETS:
+            conn.close()
+
+    return {"ok": True, "inseridos": inseridos, "atualizados": atualizados}
 
 
 # ============================================================================
