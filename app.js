@@ -206,20 +206,38 @@ function atualizarContadoresDashboard() {
 }
 
 function aplicarDadosNoEstado(dados) {
+  console.log("[Central] Dados recebidos do bootstrap:", {
+    materiais: Array.isArray(dados?.materiais) ? dados.materiais.length : typeof dados?.materiais,
+    fornecedores: Array.isArray(dados?.fornecedores) ? dados.fornecedores.length : typeof dados?.fornecedores,
+    vinculos: Array.isArray(dados?.vinculos) ? dados.vinculos.length : typeof dados?.vinculos,
+    cotacoes: Array.isArray(dados?.cotacoes) ? dados.cotacoes.length : typeof dados?.cotacoes,
+    comparativo: Array.isArray(dados?.comparativo) ? dados.comparativo.length : typeof dados?.comparativo,
+  });
+
   state.materiais = Array.isArray(dados?.materiais) ? dados.materiais : [];
   state.fornecedores = Array.isArray(dados?.fornecedores) ? dados.fornecedores : [];
   state.vinculos = Array.isArray(dados?.vinculos) ? dados.vinculos : [];
   state.cotacoes = Array.isArray(dados?.cotacoes) ? dados.cotacoes : [];
   state.comparativoItens = Array.isArray(dados?.comparativo) ? dados.comparativo : [];
 
-  atualizarContadoresDashboard();
-  atualizarSelectsGlobais();
-  renderCatalogo();
-  renderGestaoMateriais();
-  renderGestaoFornecedores();
-  renderVinculos();
-  renderHistoricoCotacoes();
-  renderComparativoGeral();
+  const tarefas = [
+    ["atualizarContadoresDashboard", atualizarContadoresDashboard],
+    ["atualizarSelectsGlobais", atualizarSelectsGlobais],
+    ["renderCatalogo", renderCatalogo],
+    ["renderGestaoMateriais", renderGestaoMateriais],
+    ["renderGestaoFornecedores", renderGestaoFornecedores],
+    ["renderVinculos", renderVinculos],
+    ["renderHistoricoCotacoes", renderHistoricoCotacoes],
+    ["renderComparativoGeral", renderComparativoGeral],
+  ];
+
+  for (const [nome, fn] of tarefas) {
+    try {
+      fn();
+    } catch (err) {
+      console.error(`[Central] Falha ao executar ${nome}:`, err);
+    }
+  }
 }
 
 async function carregarTudo() {
@@ -1204,30 +1222,46 @@ function garantirPainelBackup() {
 // ============================================================================
 function ativarViewPrincipal(viewName) {
   if (!viewName) return;
+  const limpo = String(viewName).replace(/^#/, "").replace(/^view-/, "");
+  console.log("[Central] Alternando para view:", limpo);
+
   $$(".nav-item").forEach((b) => {
-    const bView = b.getAttribute("data-view") || b.getAttribute("data-target");
-    b.classList.toggle("active", bView === viewName);
+    const bView = String(b.getAttribute("data-view") || b.getAttribute("data-target") || "")
+      .replace(/^#/, "")
+      .replace(/^view-/, "");
+    b.classList.toggle("active", bView === limpo);
   });
 
   $$(".view-section").forEach((sec) => sec.classList.add("hidden"));
-  const target = $(`#view-${viewName}`) || $(`#${viewName}`) || $("#view-placeholder");
-  target?.classList.remove("hidden");
+  const target = $(`#view-${limpo}`) || $(`#${limpo}`) || $("#view-placeholder");
+  if (target) {
+    target.classList.remove("hidden");
+  } else {
+    console.warn("[Central] Nenhuma view encontrada para:", limpo);
+  }
 
-  if (!$(`#view-${viewName}`) && !$(`#${viewName}`) && $("#placeholder-titulo")) {
-    const activeBtn = $(`.nav-item[data-view="${viewName}"]`);
-    $("#placeholder-titulo").textContent = activeBtn ? activeBtn.textContent.trim() : viewName;
+  if (!$(`#view-${limpo}`) && !$(`#${limpo}`) && $("#placeholder-titulo")) {
+    const activeBtn = $(`.nav-item[data-view="${limpo}"], .nav-item[data-view="view-${limpo}"]`);
+    $("#placeholder-titulo").textContent = activeBtn ? activeBtn.textContent.trim() : limpo;
     garantirPainelBackup();
   }
-  if (viewName === "comparativo") {
-    renderComparativoGeral();
+  if (limpo === "comparativo") {
+    try {
+      renderComparativoGeral();
+    } catch (err) {
+      console.error("[Central] Falha ao renderizar comparativo:", err);
+    }
   }
 }
 
 function bindNavegacao() {
   document.addEventListener("click", (e) => {
+    const elementoClicado = e.target instanceof Element ? e.target : e.target?.parentElement;
+    if (!elementoClicado) return;
+
     // 1. Navegação lateral principal
-    const navBtn = e.target.closest(".nav-item[data-view], .nav-item[data-target]");
-    if (navBtn) {
+    const navBtn = elementoClicado.closest(".nav-item[data-view], .nav-item[data-target], [data-view]");
+    if (navBtn && navBtn.matches(".nav-item, [data-view]")) {
       e.preventDefault();
       const viewName = navBtn.getAttribute("data-view") || navBtn.getAttribute("data-target");
       ativarViewPrincipal(viewName);
@@ -1235,7 +1269,7 @@ function bindNavegacao() {
     }
 
     // 2. Abas e sub-abas internas (.tab-btn, .subtab-btn, [data-tab], [data-subtab])
-    const tabBtn = e.target.closest("[data-tab], [data-subtab], .tab-btn, .subtab-btn");
+    const tabBtn = elementoClicado.closest("[data-tab], [data-subtab], .tab-btn, .subtab-btn");
     if (tabBtn) {
       const targetId =
         tabBtn.getAttribute("data-tab") ||
