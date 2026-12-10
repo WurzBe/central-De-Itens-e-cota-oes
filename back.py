@@ -59,7 +59,7 @@ SQLITE_PATH = os.getenv("SQLITE_PATH", str(BASE_DIR / "central.db")).strip()
 IS_SHEETS = bool(APPS_SCRIPT_URL)
 IS_POSTGRES = bool(DATABASE_URL) and not IS_SHEETS
 
-app = FastAPI(title="Central de Cotações API", version="3.4.0")
+app = FastAPI(title="Central de Cotações API", version="3.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -164,6 +164,14 @@ def _sheets_invalidate(sheet: Optional[str] = None) -> None:
 def _sheets_next_id(sheet: str) -> int:
     rows = _sheets_get_all(sheet, force_refresh=True)
     max_id = 0
+    for r in rows:
+        try:
+            max_id = max(max_id, int(float(r.get("id") or 0)))
+        except (ValueError, TypeError):
+            pass
+    return max_id + 1
+
+
 def _sheets_insert_batch(sheet: str, rows: List[Dict[str, Any]]) -> List[Any]:
     """Insere múltiplos registros na planilha em uma única chamada (com fallback para insert unitário)."""
     if not rows:
@@ -174,7 +182,6 @@ def _sheets_insert_batch(sheet: str, rows: List[Dict[str, Any]]) -> List[Any]:
             _sheets_invalidate(sheet)
             return res.get("ids") or [r.get("id") for r in rows]
         except Exception:
-            # Fallback compatível caso o Apps Script não tenha ação insert_batch
             ids: List[Any] = []
             for r in rows:
                 registro = dict(r)
@@ -769,15 +776,6 @@ class ImportarCotacaoJsonIn(BaseModel):
     itens: List[ItemImportacao] = Field(default_factory=list)
 
 
-class BackupPayloadIn(BaseModel):
-    materiais: List[Dict[str, Any]] = Field(default_factory=list)
-    fornecedores: List[Dict[str, Any]] = Field(default_factory=list)
-    vinculos: List[Dict[str, Any]] = Field(default_factory=list)
-    cotacoes: List[Dict[str, Any]] = Field(default_factory=list)
-    cotacao_itens: List[Dict[str, Any]] = Field(default_factory=list)
-    substituir_existentes: bool = False
-
-
 def classificar_grupo_tecnico(texto: str) -> Optional[str]:
     t = (texto or "").lower()
     if any(
@@ -817,7 +815,7 @@ def classificar_grupo_tecnico(texto: str) -> Optional[str]:
 _MARCAS_CONHECIDAS = [
     "KROHNE", "SAINT-GOBAIN", "SAINT GOBAIN", "AMANCO", "TIGRE", "ENDRESS+HAUSER",
     "ENDRESS", "SIEMENS", "ABB", "SCHNEIDER", "WEG", "FLSMIDTH", "KSB", "GRUNDFOS",
-    "XYLEM", "BERMAD", "DOROT", "AVK", "CONAUT", "HITER", "VALMICRO",
+    "XYLEM", "BERMAD", "DOROT", "AVK", "CONAUT", "HITER", "VALMICRO", "PAM", "KANAFLEX",
 ]
 
 
@@ -828,7 +826,7 @@ def extrair_especificacoes_tecnicas(desc: str, texto_contexto: str = "") -> Dict
     dn_match = re.search(r"\bDN\s*[-:]?\s*(\d{2,4})\b", texto, re.IGNORECASE)
     de_match = re.search(r"\bDE\s*[-:]?\s*(\d{2,4}(?:[.,]\d+)?)\b", texto, re.IGNORECASE)
     pn_match = re.search(r"\bPN\s*[-:]?\s*(\d{1,3})\b", texto, re.IGNORECASE)
-    tag_match = re.search(r"\bTAG\s*[-:]?\s*([A-Z0-9_-]{2,20})\b", texto, re.IGNORECASE)
+    tag_match = re.search(r"\b(?:TAG|C[ÓO]D(?:IGO)?|CAJ|REF)\s*[-:]?\s*([A-Z0-9._-]{2,20})\b", texto, re.IGNORECASE)
     fab_match = re.search(
         r"\b(?:FAB(?:RICANTE)?|MARCA)\s*[:\-]\s*([A-Za-z0-9À-ÿ &.-]{2,35})",
         ctx,
@@ -885,7 +883,8 @@ def _parse_numero_br(raw: str) -> float:
 
 
 _NUM_DECIMAL_RE = re.compile(r"(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})")
-_UNIDADES_RE = re.compile(r"^(UN|UND|UNID|PC|PÇ|M|MT|MTS|KG|L|LT|CX|CJ|JG|RL|TB|BR|PAR|JG)$", re.IGNORECASE)
+_UNIDADES_RE = re.compile(r"^(UN|UND|UNID|PC|PÇ|M|MT|MTS|KG|L|LT|CX|CJ|JG|RL|TB|BR|PAR|M2|M3)$", re.IGNORECASE)
+_NCM_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}$|^\d{8}$")
 
 
 def extrair_texto_pdf(pdf_bytes: bytes) -> Tuple[str, List[List[str]], str]:
@@ -904,18 +903,18 @@ def extrair_texto_pdf(pdf_bytes: bytes) -> Tuple[str, List[List[str]], str]:
                     if t_layout.strip():
                         textos.append(f"--- PÁG {idx} ---\n{t_layout}")
 
-                    tabelas_pag = page.extract_tables() or []
-                    if not tabelas_pag:
-                        tabelas_pag = page.extract_tables(
-                            table_settings={
-                                "vertical_strategy": "text",
-                                "horizontal_strategy": "text",
-                                "snap_tolerance": 4,
-                                "join_tolerance": 4,
-                            }
-                        ) or []
+                    tabelas_linhas = page.extract_tables() or []
+                    tabelas_texto = page.extract_tables(
+                        table_settings={
+                            "vertical_strategy": "text",
+                            "horizontal_strategy": "text",
+                            "snap_tolerance": 4,
+                            "join_tolerance": 4,
+                        }
+                    ) or []
 
-                    for tabela in tabelas_pag:
+                    todas_tabelas = tabelas_linhas + (tabelas_texto if not tabelas_linhas else [])
+                    for tabela in todas_tabelas:
                         for row in tabela:
                             limpos = [re.sub(r"\s+", " ", (c or "")).strip() for c in row]
                             if any(limpos):
@@ -986,12 +985,12 @@ def _emparelhar_valores(valores: List[float], qtd: float) -> Tuple[float, float]
 
 def _extrair_frete(linhas: List[str]) -> str:
     for ln in linhas:
-        m = re.search(r"\bFRETE\s*[:\-]?\s*([^\n|]+)", ln, re.IGNORECASE)
+        m = re.search(r"\b(?:FRETE|TIPO\s+DE\s+FRETE|CONDI[ÇC][ÃA]O\s+DE\s+FRETE)\s*[:\-]?\s*([^\n|]+)", ln, re.IGNORECASE)
         if m:
             val = re.sub(r"\s+", " ", m.group(1)).strip(" -•|")
             if val:
                 return val[:80]
-        if re.search(r"\b(CIF|FOB)\b", ln) and len(ln) <= 60:
+        if re.search(r"\b(CIF|FOB|FRETE\s+INCLUSO|SEM\s+FRETE)\b", ln, re.IGNORECASE) and len(ln) <= 75:
             return ln.strip(" -•|")[:80]
     return ""
 
@@ -1012,6 +1011,7 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
         if 4 <= len(cand_esp) <= 120:
             espec_geral = cand_esp
 
+    col_cod: Optional[int] = None
     col_desc: Optional[int] = None
     col_dn_ref: Optional[int] = None
     col_qtd: Optional[int] = None
@@ -1019,6 +1019,7 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
     col_unit: Optional[int] = None
     col_total: Optional[int] = None
     col_prazo: Optional[int] = None
+    col_ncm: Optional[int] = None
     tabela_ativa = False
 
     for row in tabelas:
@@ -1028,7 +1029,7 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
 
         if any(
             k in linha_unida
-            for k in ("ncm", "cofins", "referência avk", "referencia avk", "peso teórico", "lista de componentes")
+            for k in ("referência avk", "referencia avk", "peso teórico", "lista de componentes", "condições gerais")
         ):
             tabela_ativa = False
             continue
@@ -1043,13 +1044,14 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
                 for k in (
                     "descri", "produto", "material", "especifica", "discrimina",
                     "item", "dn", "bitola", "medida", "diam", "diâm", "ref",
-                    "código", "codigo",
+                    "código", "codigo", "cód", "cod", "caj", "tag",
                 )
             )
             for c in row_low
         )
 
         if tem_preco and tem_id_item:
+            col_cod = None
             col_desc = None
             col_dn_ref = None
             col_qtd = None
@@ -1057,12 +1059,17 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
             col_unit = None
             col_total = None
             col_prazo = None
+            col_ncm = None
             tabela_ativa = True
 
             for idx, c in enumerate(row_low):
-                if any(k in c for k in ("descri", "produto", "material", "especifica", "discrimina")) and col_desc is None:
+                if "ncm" in c and col_ncm is None:
+                    col_ncm = idx
+                elif any(k in c for k in ("código", "codigo", "cód", "cod", "caj", "tag", "sku", "ref")) and col_cod is None:
+                    col_cod = idx
+                elif any(k in c for k in ("descri", "produto", "material", "especifica", "discrimina")) and col_desc is None:
                     col_desc = idx
-                elif re.search(r"\b(dn|bitola|medida|diam|diâm|ref|código|codigo)\b", c) and col_dn_ref is None:
+                elif re.search(r"\b(dn|bitola|medida|diam|diâm)\b", c) and col_dn_ref is None:
                     col_dn_ref = idx
                 elif any(k in c for k in ("qtd", "qtde", "quant")) and col_qtd is None:
                     col_qtd = idx
@@ -1081,9 +1088,17 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
                     col_total = idx
                 elif ("prazo" in c or "entr" in c or "prz" in c) and col_prazo is None:
                     col_prazo = idx
+                elif c in ("item", "nº", "no") and col_cod is None:
+                    col_cod = idx
             continue
 
         if tabela_ativa and (col_desc is not None or col_dn_ref is not None or col_unit is not None or col_total is not None):
+            cod_val = ""
+            if col_cod is not None and col_cod < len(row_clean):
+                cand_cod = row_clean[col_cod].strip()
+                if cand_cod and not _NCM_RE.match(cand_cod) and len(cand_cod) <= 22:
+                    cod_val = cand_cod
+
             desc_val = ""
             if col_desc is not None and col_desc < len(row_clean):
                 desc_val = _limpar_descricao_item(row_clean[col_desc])
@@ -1096,28 +1111,42 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
                     desc_val = f"Item DN {dn_txt}" if not dn_txt.upper().startswith("DN") else dn_txt
             else:
                 candidatos_texto = [
-                    c for c in row_clean if c and not _NUM_DECIMAL_RE.fullmatch(c.strip()) and not _UNIDADES_RE.match(c.strip())
+                    c for idx_c, c in enumerate(row_clean)
+                    if idx_c not in (col_cod, col_ncm)
+                    and c
+                    and not _NUM_DECIMAL_RE.fullmatch(c.strip())
+                    and not _UNIDADES_RE.match(c.strip())
+                    and not _NCM_RE.match(c.strip())
                 ]
                 desc_val = _limpar_descricao_item(max(candidatos_texto, key=len)) if candidatos_texto else ""
 
             if not desc_val or len(desc_val) < 3:
                 continue
-            if any(desc_val.lower().startswith(p) for p in ("total", "subtotal", "ncm", "icms", "pis", "cofins", "ipi")):
+            if any(desc_val.lower().startswith(p) for p in ("total", "subtotal", "icms", "pis", "cofins", "ipi")):
                 tabela_ativa = False
                 continue
 
             qtd_val = 1.0
-            if col_qtd is not None and col_qtd < len(row_clean) and row_clean[col_qtd]:
-                q_parsed = _parse_numero_br(row_clean[col_qtd])
-                if 0 < q_parsed <= 100000:
-                    qtd_val = q_parsed
-
             un_val = "UN"
+            if col_qtd is not None and col_qtd < len(row_clean) and row_clean[col_qtd]:
+                raw_q = row_clean[col_qtd].strip()
+                m_qu = re.match(r"^(\d+(?:[.,]\d+)?)\s*([A-Za-z]{1,6})?$", raw_q)
+                if m_qu:
+                    q_parsed = _parse_numero_br(m_qu.group(1))
+                    if 0 < q_parsed <= 100000:
+                        qtd_val = q_parsed
+                    if m_qu.group(2) and _UNIDADES_RE.match(m_qu.group(2)):
+                        un_val = m_qu.group(2).upper()
+                else:
+                    q_parsed = _parse_numero_br(raw_q)
+                    if 0 < q_parsed <= 100000:
+                        qtd_val = q_parsed
+
             if col_un is not None and col_un < len(row_clean) and row_clean[col_un]:
                 un_cand = re.sub(r"[^A-Za-z0-9%]", "", row_clean[col_un]).upper()
                 if un_cand:
                     un_val = un_cand[:8]
-            else:
+            elif un_val == "UN":
                 for cell in row_clean:
                     if _UNIDADES_RE.match(cell.strip()):
                         un_val = cell.strip().upper()
@@ -1131,7 +1160,12 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
                 v_total = round(_parse_numero_br(row_clean[col_total]), 2)
 
             if v_unit <= 0 or v_total <= 0:
-                nums_linha = [_parse_numero_br(m.group(1)) for c in row_clean for m in _NUM_DECIMAL_RE.finditer(c)]
+                nums_linha = [
+                    _parse_numero_br(m.group(1))
+                    for idx_c, c in enumerate(row_clean)
+                    if idx_c not in (col_cod, col_ncm) and not _NCM_RE.match(c.strip())
+                    for m in _NUM_DECIMAL_RE.finditer(c)
+                ]
                 nums_grandes = [n for n in nums_linha if n > 0 and n != qtd_val]
                 u_p, t_p = _emparelhar_valores(nums_grandes, qtd_val)
                 if v_unit <= 0:
@@ -1152,13 +1186,13 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
                 itens[-1]["descricao"] = f"{itens[-1]['descricao']} {desc_val}".strip()
                 continue
 
-            specs = extrair_especificacoes_tecnicas(desc_val, texto_contexto=texto_completo[:2000])
+            specs = extrair_especificacoes_tecnicas(desc_val, texto_contexto=texto_completo[:2500])
             itens.append(
                 {
                     "descricao": desc_val,
                     "fabricante": specs["fabricante"],
                     "modelo": specs["modelo"],
-                    "tag": specs["tag"],
+                    "tag": cod_val or specs["tag"],
                     "dn": specs["dn"],
                     "de": specs["de"],
                     "pn": specs["pn"],
@@ -1182,30 +1216,31 @@ def _parsear_tabelas_genericas(tabelas: List[List[str]], texto_completo: str = "
 def _parsear_linhas_tabulares_layout(linhas: List[str], prazo_geral: Optional[str], texto_completo: str) -> List[Dict[str, Any]]:
     itens: List[Dict[str, Any]] = []
     padrao_linha_preco = re.compile(
-        r"^(?:0?\d{1,3}\s+)?(.{5,140}?)\s+(\d+(?:[.,]\d+)?)\s+(UN|UND|UNID|PC|PÇ|M|MT|MTS|KG|L|LT|CX|CJ|JG|RL|TB|BR|PAR)\s+(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})\s+(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})",
+        r"^(?:([A-Z0-9._-]{1,15})\s+)?(.{5,140}?)\s+(\d+(?:[.,]\d+)?)\s*(UN|UND|UNID|PC|PÇ|M|MT|MTS|KG|L|LT|CX|CJ|JG|RL|TB|BR|PAR|M2|M3)\s+(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})\s+(?:R\$\s*)?(\d{1,3}(?:[.,]\d{3})*[.,]\d{2,4}|\d+[.,]\d{2,4})",
         re.IGNORECASE,
     )
 
     for ln in linhas:
         low = ln.lower()
-        if any(k in low for k in ("subtotal", "total geral", "valor total", "ncm", "icms", "ipi", "cofins")):
+        if any(k in low for k in ("subtotal", "total geral", "valor total", "icms", "ipi", "cofins")):
             continue
         m = padrao_linha_preco.search(ln)
         if m:
-            desc = _limpar_descricao_item(m.group(1))
-            qtd = _parse_numero_br(m.group(2)) or 1.0
-            un = m.group(3).upper()
-            v_unit = _parse_numero_br(m.group(4))
-            v_tot = _parse_numero_br(m.group(5))
+            cod_prefixo = (m.group(1) or "").strip()
+            desc = _limpar_descricao_item(m.group(2))
+            qtd = _parse_numero_br(m.group(3)) or 1.0
+            un = m.group(4).upper()
+            v_unit = _parse_numero_br(m.group(5))
+            v_tot = _parse_numero_br(m.group(6))
 
             if len(desc) >= 3 and (v_unit > 0 or v_tot > 0):
-                specs = extrair_especificacoes_tecnicas(desc, texto_contexto=texto_completo[:2000])
+                specs = extrair_especificacoes_tecnicas(desc, texto_contexto=texto_completo[:2500])
                 itens.append(
                     {
                         "descricao": desc,
                         "fabricante": specs["fabricante"],
                         "modelo": specs["modelo"],
-                        "tag": specs["tag"],
+                        "tag": cod_prefixo or specs["tag"],
                         "dn": specs["dn"],
                         "de": specs["de"],
                         "pn": specs["pn"],
@@ -1234,36 +1269,51 @@ def parsear_cotacao_texto(texto: str, tabelas: Optional[List[List[str]]] = None)
     data_emissao = ""
     frete = _extrair_frete(linhas)
 
-    for idx, ln in enumerate(linhas[:55]):
+    for idx, ln in enumerate(linhas[:65]):
         up = ln.upper()
-        if not fornecedor and re.search(r"\b(LTDA|S/A|S\.A\.|EIRELI|ME|EPP)\b", up):
-            if not any(
-                k in up
-                for k in (
-                    "MPB SANEAMENTO",
-                    "COMPANHIA AGUAS",
-                    "COMPANHIA ÁGUAS",
-                    "PREFEITURA",
-                    "MULTA",
-                    "CANCELAMENTO",
-                )
+        if not fornecedor:
+            m_rotulo = re.search(
+                r"\b(?:FORNECEDOR|RAZ[ÃA]O\s+SOCIAL|EMPRESA|VENDEDOR)\s*[:\-]\s*(.+)$",
+                ln,
+                re.IGNORECASE,
+            )
+            if m_rotulo:
+                cand_r = m_rotulo.group(1).strip(" |:-")
+                if 3 <= len(cand_r) <= 120:
+                    fornecedor = cand_r
+            elif re.search(r"\b(LTDA|S/A|S\.A\.|EIRELI|ME|EPP)\b", up) or (
+                "CNPJ" in up and idx > 0 and len(linhas[idx - 1]) >= 4
             ):
-                cand_forn = re.sub(r"^\s*\[P\d+\]\s*", "", ln).strip(" |")
-                if idx > 0 and re.match(
-                    r"^(?:V[ÁA]LVULAS|TUBOS|CONEX[ÕO]ES|COM[ÉE]RCIO|IND[ÚU]STRIA|ENGENHARIA|DO BRASIL)",
-                    cand_forn,
-                    re.IGNORECASE,
+                if not any(
+                    k in up
+                    for k in (
+                        "MPB SANEAMENTO",
+                        "COMPANHIA AGUAS",
+                        "COMPANHIA ÁGUAS",
+                        "PREFEITURA",
+                        "MULTA",
+                        "CANCELAMENTO",
+                    )
                 ):
-                    prev_ln = linhas[idx - 1].strip(" |")
-                    if 2 <= len(prev_ln) <= 35 and not any(
-                        x in prev_ln.lower() for x in ("segue", "orçamento", "orcamento", "prezado", "data", "de:", "para:")
+                    cand_forn = ln if re.search(r"\b(LTDA|S/A|S\.A\.|EIRELI|ME|EPP)\b", up) else linhas[idx - 1]
+                    cand_forn = re.sub(r"^\s*\[P\d+\]\s*", "", cand_forn).strip(" |")
+                    cand_forn = re.sub(r"\s+CNPJ.*$", "", cand_forn, flags=re.IGNORECASE).strip(" |-")
+                    if idx > 0 and re.match(
+                        r"^(?:V[ÁA]LVULAS|TUBOS|CONEX[ÕO]ES|COM[ÉE]RCIO|IND[ÚU]STRIA|ENGENHARIA|DO BRASIL)",
+                        cand_forn,
+                        re.IGNORECASE,
                     ):
-                        cand_forn = f"{prev_ln} {cand_forn}"
-                fornecedor = cand_forn[:120]
+                        prev_ln = linhas[idx - 1].strip(" |")
+                        if 2 <= len(prev_ln) <= 35 and not any(
+                            x in prev_ln.lower() for x in ("segue", "orçamento", "orcamento", "prezado", "data", "de:", "para:")
+                        ):
+                            cand_forn = f"{prev_ln} {cand_forn}"
+                    if 3 <= len(cand_forn) <= 120:
+                        fornecedor = cand_forn
 
         if not numero:
             m_num = re.search(
-                r"\b(?:PROPOSTA|ORÇAMENTO|ORCAMENTO|COTAÇÃO|COTACAO|PEDIDO|PROCESSO)\s*(?:N[º°o.]?|NR\.?|NUM\.?)?\s*[:\-]?\s*([A-Z0-9./-]{2,20})\b",
+                r"\b(?:PROPOSTA|ORÇAMENTO|ORCAMENTO|COTAÇÃO|COTACAO|PEDIDO|PROCESSO)\s*(?:N[º°o.]?|NR\.?|NUM\.?)?\s*[:\-]?\s*([A-Z0-9./-]{2,22})\b",
                 ln,
                 re.IGNORECASE,
             )
@@ -1274,7 +1324,7 @@ def parsear_cotacao_texto(texto: str, tabelas: Optional[List[List[str]]] = None)
 
         if not data_emissao:
             m_dt = re.search(
-                r"\b(?:DATA|EMISSÃO|EMISSAO)\s*(?:[:\-]|\s+(?:SEG|TER|QUA|QUI|SEX|S[ÁA]B|DOM)[A-Z-]*,?)?\s*(\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})\b",
+                r"\b(?:DATA|EMISSÃO|EMISSAO)\s*(?:[:\-]|\s+(?:SEG|TER|QUA|QUI|SEX|S[ÁA]B|DOM)[A-Z-]*,?)?\s*(\d{2}[./-]\d{2}[./-]\d{4}|\d{4}-\d{2}-\d{2})\b",
                 ln,
                 re.IGNORECASE,
             )
@@ -1284,7 +1334,7 @@ def parsear_cotacao_texto(texto: str, tabelas: Optional[List[List[str]]] = None)
     prazo_geral: Optional[str] = None
     for ln in linhas:
         m_pr = re.search(
-            r"\b(?:PRAZO\s*(?:DE\s*ENTREGA)?|ENTREGA)\s*[:\-]?\s*((?:AT[ÉE]\s*)?\d{1,3}\s*DIAS?)\b",
+            r"\b(?:PRAZO\s*(?:DE\s*ENTREGA)?|ENTREGA)\s*[:\-]?\s*((?:AT[ÉE]\s*)?\d{1,3}\s*DIAS?(?:\s+[ÚU]TEIS)?)\b",
             ln,
             re.IGNORECASE,
         )
@@ -1314,7 +1364,21 @@ def _tokens_relevantes(texto: str) -> Set[str]:
 
 
 def _enriquecer_sugestoes_materiais(itens: List[Dict[str, Any]], materiais: List[Dict[str, Any]]) -> None:
+    por_codigo = {}
+    for m in materiais:
+        c = str(m.get("codigo") or "").strip().lower()
+        if c:
+            por_codigo[c] = m
+
     for item in itens:
+        tag_cod = str(item.get("tag") or "").strip().lower()
+        if tag_cod and tag_cod in por_codigo:
+            m_exato = por_codigo[tag_cod]
+            item["material_id"] = int(m_exato["id"])
+            item["sugestao_material_nome"] = f"{m_exato.get('codigo') or ''} - {m_exato.get('nome') or m_exato.get('descricao') or ''}".strip(" -")
+            item["sugestao_score"] = 1.0
+            continue
+
         desc_tokens = _tokens_relevantes(item.get("descricao", ""))
         melhor_mat = None
         melhor_score = 0.0
@@ -1449,7 +1513,7 @@ def _sincronizar_vinculos_cotacoes(conn) -> int:
         novos: List[Dict[str, Any]] = []
         for it in itens:
             mat_id = it.get("material_id")
-            forn_id = it.get("fornecedor_id") or cot_forn.get(int(it["cotacao_id"])) if it.get("cotacao_id") not in (None, "") else it.get("fornecedor_id")
+            forn_id = it.get("fornecedor_id") or (cot_forn.get(int(it["cotacao_id"])) if it.get("cotacao_id") not in (None, "") else None)
             if mat_id not in (None, "") and forn_id not in (None, ""):
                 par = (int(mat_id), int(forn_id))
                 if par not in pares_existentes:
@@ -1597,6 +1661,22 @@ def obter_bootstrap():
             conn.close()
 
 
+# ============================================================================
+# ROTAS DE MATERIAIS
+# ============================================================================
+@app.get("/api/materiais")
+def listar_materiais():
+    if IS_SHEETS:
+        return [_normalizar_material(r) for r in _sheets_get_all("materiais")]
+    conn = _get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM materiais ORDER BY id DESC")
+        return [_normalizar_material(r) for r in _rows_to_dicts(cur, cur.fetchall())]
+    finally:
+        conn.close()
+
+
 @app.post("/api/materiais")
 def criar_material(payload: MaterialIn):
     nome_final = (payload.nome or payload.descricao or "").strip()
@@ -1631,13 +1711,7 @@ def criar_material(payload: MaterialIn):
     }
 
     if IS_SHEETS:
-        existentes = _sheets_get_all("materiais")
-        next_id = 1
-        for m in existentes:
-            try:
-                next_id = max(next_id, int(float(m.get("id") or 0)) + 1)
-            except (ValueError, TypeError):
-                pass
+        next_id = _sheets_next_id("materiais")
         dados["id"] = next_id
         _sheets_insert_batch("materiais", [dados])
         return {"ok": True, "id": next_id}
@@ -1989,13 +2063,7 @@ def criar_fornecedor(payload: FornecedorIn):
     }
 
     if IS_SHEETS:
-        existentes = _sheets_get_all("fornecedores")
-        next_id = 1
-        for f in existentes:
-            try:
-                next_id = max(next_id, int(float(f.get("id") or 0)) + 1)
-            except (ValueError, TypeError):
-                pass
+        next_id = _sheets_next_id("fornecedores")
         dados["id"] = next_id
         _sheets_insert_batch("fornecedores", [dados])
         return {"ok": True, "id": next_id}
@@ -2101,13 +2169,7 @@ def criar_vinculo(payload: VinculoIn):
     }
 
     if IS_SHEETS:
-        existentes = _sheets_get_all("material_fornecedor_vinculos")
-        next_id = 1
-        for v in existentes:
-            try:
-                next_id = max(next_id, int(float(v.get("id") or 0)) + 1)
-            except (ValueError, TypeError):
-                pass
+        next_id = _sheets_next_id("material_fornecedor_vinculos")
         dados["id"] = next_id
         _sheets_insert_batch("material_fornecedor_vinculos", [dados])
         return {"ok": True, "id": next_id}
