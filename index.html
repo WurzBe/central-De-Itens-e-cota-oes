@@ -9,7 +9,7 @@
 </head>
 <body>
   <div class="app-layout">
-    <!-- Sidebar -->
+    <!-- Barra lateral de navegação e indicadores do banco -->
     <aside class="sidebar">
       <div class="brand">
         <h1>🧰 Central de Suprimentos</h1>
@@ -34,7 +34,7 @@
       </div>
     </aside>
 
-    <!-- Área Principal -->
+    <!-- Área principal -->
     <main class="main-content">
       <!-- 1. Pesquisa & Catálogo -->
       <section id="view-catalogo" class="view active">
@@ -146,7 +146,21 @@
               <strong>✨ Preenchimento Inteligente de Especificações</strong>
               <p class="muted-text">Identifica automaticamente Material de fabricação, Categoria, DN e PN a partir da descrição.</p>
             </div>
-            <button id="btn-preencher-specs" class="btn-secondary">✨ Atualizar Specs Pendentes</button>
+            <div class="toolbar-actions">
+              <button type="button" id="btn-preencher-specs" class="btn-secondary">✨ Atualizar Specs Pendentes</button>
+              <button type="button" id="btn-limpar-base-materiais" class="btn-danger">🧹 Limpar Base de Itens</button>
+            </div>
+          </div>
+
+          <div id="confirmar-limpar-base-box" class="card confirm-danger-box hidden">
+            <div>
+              <strong>⚠️ Atenção: isso apagará todos os materiais da base de itens</strong>
+              <p class="muted-text">Clique novamente em confirmar para executar a limpeza permanente da tabela de materiais.</p>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" id="btn-cancelar-limpar-base" class="btn-secondary">Cancelar</button>
+              <button type="button" id="btn-confirmar-limpar-base" class="btn-danger">🗑️ Sim, limpar toda a base</button>
+            </div>
           </div>
 
           <div class="tabs">
@@ -255,7 +269,7 @@
               <strong>🔄 Sincronização Automática de Cotações</strong>
               <p class="muted-text">Vincula automaticamente fornecedores que já enviaram propostas aos respectivos materiais.</p>
             </div>
-            <button id="btn-sincronizar-vinc" class="btn-secondary">🔄 Sincronizar Agora</button>
+            <button type="button" id="btn-sincronizar-vinc" class="btn-secondary">🔄 Sincronizar Agora</button>
           </div>
 
           <div class="master-detail">
