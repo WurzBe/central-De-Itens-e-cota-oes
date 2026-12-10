@@ -12,6 +12,7 @@ const state = {
   fornecedorSelecionado: null,
   cotacaoSelecionada: null,
   pdfPreview: null,
+  rascunhoCotacao: [],
   modoVisualizacao: "cards",
   paginaAtual: 1,
   itensPorPagina: 50,
@@ -30,1752 +31,1019 @@ const state = {
     fornecedoresPorId: new Map(),
     itensPorMaterialId: new Map(),
     resumoPrecoPorMaterialId: new Map(),
-    textoBuscaMateriais: new Map()
-  },
-  cacheFiltro: {
-    chave: "",
-    lista: []
-  },
-  renderToken: 0
+    categorias: [],
+    materiaisFabricacao: []
+  }
 };
+
+// Constantes auxiliares de seleção e opções
+const STATUS_OPCOES = ["Em revisão", "Validado", "Inativo"];
+const TIPOS_RELACAO_VINCULO = ["Fornecedor", "Fabricante", "Distribuidor", "Cotação", "Aprovado"];
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
+// Formata valores numéricos em moeda brasileira (R$)
+function fmtMoeda(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return "Sem cotação";
+  return num.toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4
+  });
+}
+
+// Exibe mensagem temporária de aviso/sucesso na tela
+function showToast(msg, tipo = "info") {
+  const el = $("#toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `toast ${tipo}`;
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => {
+    el.classList.add("hidden");
+  }, 4200);
+}
+
+// Atualiza os blocos de feedback inline de formulários/importações
+function setFeedbackBox(selector, mensagem, tipo = "info", mostrarSpinner = false) {
+  const box = $(selector);
+  if (!box) return;
+  if (!mensagem) {
+    box.className = "import-feedback hidden";
+    box.innerHTML = "";
+    return;
+  }
+  box.className = `import-feedback ${tipo}`;
+  const spinnerHtml = mostrarSpinner ? `<span class="spinner" aria-hidden="true"></span>` : "";
+  const textoEscapado = escapeHtml(mensagem);
+  box.innerHTML = `${spinnerHtml}<span>${textoEscapado}</span>`;
+  box.classList.remove("hidden");
+}
+
+// Alterna estado visual de carregamento em botões
+function setBotaoCarregando(btn, carregando, textoCarregando = "Processando...") {
+  if (!btn) return;
+  if (carregando) {
+    if (!btn.dataset.originalHtml) {
+      btn.dataset.originalHtml = btn.innerHTML;
+    }
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spinner" aria-hidden="true"></span><span>${escapeHtml(textoCarregando)}</span>`;
+  } else {
+    btn.disabled = false;
+    if (btn.dataset.originalHtml) {
+      btn.innerHTML = btn.dataset.originalHtml;
+      delete btn.dataset.originalHtml;
+    }
+  }
+}
+
+// Escapa caracteres HTML para evitar injeção na renderização dinâmica
 function escapeHtml(str) {
-  if (str === null || str === undefined) return "";
-  return String(str)
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/"/g, "&quot;");
 }
 
-function normalizarTextoBusca(str) {
-  return (str || "")
-    .toString()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
+// Extrai mensagem de erro legível de respostas HTTP ou exceções
+function extrairMensagemErro(err, fallback = "Erro na requisição.") {
+  if (!err) return fallback;
+  if (typeof err === "string") return err;
+  if (err.detail) {
+    return typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail);
+  }
+  if (err.erro) return String(err.erro);
+  if (err.message) return String(err.message);
+  return fallback;
 }
 
-function normalizarSemAcentosRapido(str) {
-  if (!str) return "";
-  return String(str)
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
+// Wrapper de chamadas JSON à API
+async function apiJson(path, options = {}) {
+  const headers = Object.assign({}, options.headers || {});
+  if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  let resp;
+  try {
+    resp = await fetch(`${API_BASE}${path}`, Object.assign({}, options, { headers }));
+  } catch (networkErr) {
+    throw new Error(`Falha de rede ao acessar ${path}: ${networkErr.message || "sem conexão"}`);
+  }
+
+  const contentType = resp.headers.get("content-type") || "";
+  let data = null;
+  if (contentType.includes("application/json")) {
+    data = await resp.json().catch(() => null);
+  } else {
+    const text = await resp.text().catch(() => "");
+    data = text ? { detail: text } : null;
+  }
+
+  if (!resp.ok) {
+    throw new Error(extrairMensagemErro(data, `Erro HTTP ${resp.status}`));
+  }
+  return data;
 }
 
-function formatNum(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num)) return "0";
-  return Number.isInteger(num)
-    ? String(num)
-    : num.toLocaleString("pt-BR", { maximumFractionDigits: 4 });
+// Wrapper para upload de arquivos via FormData
+async function apiForm(path, formData, method = "POST") {
+  let resp;
+  try {
+    resp = await fetch(`${API_BASE}${path}`, {
+      method,
+      body: formData
+    });
+  } catch (networkErr) {
+    throw new Error(`Falha de rede ao enviar arquivo para ${path}: ${networkErr.message || "sem conexão"}`);
+  }
+
+  const contentType = resp.headers.get("content-type") || "";
+  let data = null;
+  if (contentType.includes("application/json")) {
+    data = await resp.json().catch(() => null);
+  } else {
+    const text = await resp.text().catch(() => "");
+    data = text ? { detail: text } : null;
+  }
+
+  if (!resp.ok) {
+    throw new Error(extrairMensagemErro(data, `Erro HTTP ${resp.status}`));
+  }
+  return data;
 }
 
-function formatDateBR(iso) {
-  if (!iso) return "—";
-  const s = String(iso).trim();
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
-  return s;
-}
-
-function formatBRL(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num)) return "R$ 0,00";
-  return num.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-}
-
-function showToast(msg, type = "info") {
-  const toastEl = $("#toast");
-  if (toastEl) {
-    toastEl.textContent = msg;
-    toastEl.className = `toast ${type}`;
-    toastEl.classList.remove("hidden");
-    clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => {
-      toastEl.classList.add("hidden");
-    }, 3800);
-    return;
+// Lê cache local de bootstrap para exibição imediata
+function lerCacheBootstrap() {
+  try {
+    const raw = localStorage.getItem(CACHE_BOOTSTRAP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
   }
 }
 
-async function apiRequest(path, options = {}, tentativas = 2) {
-  const headers = new Headers(options.headers || {});
-  const isFormData = options.body instanceof FormData;
-  if (!isFormData && options.body && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-
-  for (let tentativa = 0; tentativa <= tentativas; tentativa += 1) {
-    try {
-      const resp = await fetch(`${API_BASE}${path}`, {
-        ...options,
-        headers,
-        credentials: "same-origin"
-      });
-
-      if (resp.status === 401) {
-        throw new Error("Sessão não autenticada (401). Verifique usuário e senha.");
-      }
-
-      if (!resp.ok) {
-        let detalhe = `HTTP ${resp.status}`;
-        try {
-          const errJson = await resp.json();
-          detalhe = errJson.detail || errJson.erro || errJson.message || detalhe;
-        } catch {
-          const txt = await resp.text().catch(() => "");
-          if (txt) detalhe = txt.slice(0, 220);
-        }
-
-        const transitorio = [502, 503, 504].includes(resp.status);
-        if (transitorio && tentativa < tentativas) {
-          await new Promise((r) => setTimeout(r, 450 * (tentativa + 1)));
-          continue;
-        }
-        throw new Error(detalhe);
-      }
-
-      const contentType = resp.headers.get("content-type") || "";
-      if (contentType.includes("application/json")) {
-        return await resp.json();
-      }
-      return await resp.text();
-    } catch (err) {
-      const msg = String(err?.message || "");
-      const redeTemporaria =
-        err?.name === "TypeError" || /failed to fetch|network|load failed|timeout/i.test(msg);
-      if (redeTemporaria && tentativa < tentativas) {
-        await new Promise((r) => setTimeout(r, 450 * (tentativa + 1)));
-        continue;
-      }
-      throw err;
-    }
+// Salva snapshot leve no localStorage
+function salvarCacheBootstrap(payload) {
+  try {
+    localStorage.setItem(CACHE_BOOTSTRAP_KEY, JSON.stringify({
+      ts: Date.now(),
+      materiais: payload.materiais || [],
+      fornecedores: payload.fornecedores || [],
+      vinculos: payload.vinculos || [],
+      cotacoes: payload.cotacoes || [],
+      comparativo: payload.comparativo || []
+    }));
+  } catch {
+    // Ignora quota excedida
   }
 }
 
-function classificarGrupoLocal(texto) {
-  const t = normalizarTextoBusca(texto);
-  if (
-    /vazao|hidrometro|eletromagnetico|ultrassonico|pressao|transmissor|manometro|sensor|piezometro|inclinometro|instrumentacao|nivel/.test(
-      t
-    )
-  ) {
-    return "medicao_vazao_instrumentacao";
-  }
-  if (
-    /\btubo\b|conexao|flange|valvula|curva|joelho|luva|registro|pvc|pead|aco carbono|ferro fundido|\bdn\b|\bpn\b|hidraulica/.test(
-      t
-    )
-  ) {
-    return "tubos_conexoes_hidraulica";
-  }
-  if (
-    /\bcabo\b|disjuntor|contator|painel|\bclp\b|\bihm\b|rele|transformador|inversor|comando|automacao|eletrica|borne/.test(
-      t
-    )
-  ) {
-    return "eletrica_automacao";
-  }
-  return "outros";
+// Marca todas as views como sujas para re-renderização
+function marcarTodasSujas() {
+  state.sujas.catalogo = true;
+  state.sujas.gestaoMateriais = true;
+  state.sujas.gestaoFornecedores = true;
+  state.sujas.vinculos = true;
+  state.sujas.historicoCotacoes = true;
+  state.sujas.comparativo = true;
+  state.sujas.selects = true;
 }
 
-function labelGrupoTecnico(grupo) {
-  const mapa = {
-    medicao_vazao_instrumentacao: "Medição, Vazão & Instrumentação",
-    tubos_conexoes_hidraulica: "Tubos, Conexões & Hidráulica",
-    eletrica_automacao: "Elétrica & Automação",
-    outros: "Geral / Outros"
-  };
-  return mapa[grupo] || grupo || "Geral / Outros";
-}
-
-function detectarAplicacaoMaterial(m) {
-  const texto = normalizarTextoBusca(
-    `${m?.nome || ""} ${m?.descricao || ""} ${m?.especificacao || ""} ${m?.descricao_tecnica || ""} ${m?.categoria || ""} ${m?.aplicacao || ""}`
-  );
-  const apps = [];
-  if (/\besgoto\b|rede coletora|\bjei\b|serie normal/.test(texto)) apps.push("Esgoto");
-  if (/drenagem|agua pluvial|aguas pluviais|galeria/.test(texto)) apps.push("Drenagem");
-  if (/\bagua\b|adutora|potavel|reservatorio/.test(texto)) apps.push("Água");
-  if (/incendio|hidrante/.test(texto)) apps.push("Incêndio");
-  return apps;
-}
-
-function resumoPrecoMaterial(materialId) {
-  const idNum = Number(materialId);
-  if (state.indices.resumoPrecoPorMaterialId.has(idNum)) {
-    return state.indices.resumoPrecoPorMaterialId.get(idNum);
-  }
-
-  const itens = state.indices.itensPorMaterialId.get(idNum) || [];
-  let menor = null;
-  let qtdCots = 0;
-
-  for (const it of itens) {
-    const vAtual = Number(it.valor_unitario ?? it.preco_unitario ?? 0);
-    if (vAtual > 0) {
-      qtdCots += 1;
-      if (menor === null || vAtual < menor.valor) {
-        menor = {
-          valor: vAtual,
-          fornecedor: it.fornecedor_nome || "—",
-          data: it.data_emissao || "—"
-        };
-      }
-    }
-  }
-
-  const resumo = menor
-    ? {
-        menorPreco: menor.valor,
-        melhorFornecedor: menor.fornecedor,
-        ultimaData: menor.data,
-        qtdCots
-      }
-    : { menorPreco: null, melhorFornecedor: "—", ultimaData: "—", qtdCots: 0 };
-
-  state.indices.resumoPrecoPorMaterialId.set(idNum, resumo);
-  return resumo;
-}
-
+// Reconstrói índices em memória para buscas e resumos de preços rápidos
 function reconstruirIndices() {
-  state.indices.materiaisPorId.clear();
-  state.indices.fornecedoresPorId.clear();
-  state.indices.itensPorMaterialId.clear();
-  state.indices.resumoPrecoPorMaterialId.clear();
-  state.indices.textoBuscaMateriais.clear();
-  state.cacheFiltro.chave = "";
-  state.cacheFiltro.lista = [];
+  const matMap = new Map();
+  const fornMap = new Map();
+  const itensPorMat = new Map();
+  const resumoPreco = new Map();
+  const categoriasSet = new Set();
+  const fabMatSet = new Set();
 
   for (const m of state.materiais) {
-    if (m?.id !== undefined && m?.id !== null) {
-      const mId = Number(m.id);
-      state.indices.materiaisPorId.set(mId, m);
-      state.indices.textoBuscaMateriais.set(
-        mId,
-        normalizarSemAcentosRapido(
-          `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.especificacao || ""} ${m.fabricante || ""} ${m.modelo || ""} ${m.dn || ""} ${m.pn || ""} ${m.aplicacao || ""}`
-        ).trim()
-      );
+    if (m && m.id !== undefined && m.id !== null) {
+      matMap.set(Number(m.id), m);
     }
+    const cat = String(m.categoria || m.grupo_tecnico || "").trim();
+    if (cat) categoriasSet.add(cat);
+    const fabMat = String(m.material_fabricacao || "").trim();
+    if (fabMat) fabMatSet.add(fabMat);
   }
 
   for (const f of state.fornecedores) {
-    if (f?.id !== undefined && f?.id !== null) {
-      state.indices.fornecedoresPorId.set(Number(f.id), f);
+    if (f && f.id !== undefined && f.id !== null) {
+      fornMap.set(Number(f.id), f);
     }
   }
 
-  for (const it of state.comparativoItens) {
-    if (it?.material_id !== undefined && it?.material_id !== null) {
-      const mId = Number(it.material_id);
-      if (!state.indices.itensPorMaterialId.has(mId)) {
-        state.indices.itensPorMaterialId.set(mId, []);
+  for (const item of state.comparativoItens) {
+    const matId = Number(item.material_id);
+    if (!Number.isFinite(matId) || matId <= 0) continue;
+
+    if (!itensPorMat.has(matId)) {
+      itensPorMat.set(matId, []);
+    }
+    itensPorMat.get(matId).push(item);
+
+    const precoUnit = Number(item.valor_unitario ?? item.preco_unitario ?? 0);
+    if (Number.isFinite(precoUnit) && precoUnit > 0) {
+      const atual = resumoPreco.get(matId);
+      const fornNome = item.fornecedor_nome ||
+        (item.fornecedor_id ? (fornMap.get(Number(item.fornecedor_id))?.razao_social || fornMap.get(Number(item.fornecedor_id))?.nome) : "") ||
+        "—";
+
+      if (!atual || precoUnit < atual.menorPreco) {
+        resumoPreco.set(matId, {
+          menorPreco: precoUnit,
+          melhorFornecedor: fornNome,
+          qtdCotacoes: (atual?.qtdCotacoes || 0) + 1
+        });
+      } else {
+        atual.qtdCotacoes += 1;
       }
-      state.indices.itensPorMaterialId.get(mId).push(it);
+    }
+  }
+
+  state.indices.materiaisPorId = matMap;
+  state.indices.fornecedoresPorId = fornMap;
+  state.indices.itensPorMaterialId = itensPorMat;
+  state.indices.resumoPrecoPorMaterialId = resumoPreco;
+  state.indices.categorias = Array.from(categoriasSet).sort((a, b) => a.localeCompare(b, "pt-BR"));
+  state.indices.materiaisFabricacao = Array.from(fabMatSet).sort((a, b) => a.localeCompare(b, "pt-BR"));
+}
+
+// ============================================================================
+// CARREGAMENTO DE DADOS E BOOTSTRAP
+// ============================================================================
+function aplicarPayloadEstado(payload) {
+  state.materiais = Array.isArray(payload.materiais) ? payload.materiais : [];
+  state.fornecedores = Array.isArray(payload.fornecedores) ? payload.fornecedores : [];
+  state.vinculos = Array.isArray(payload.vinculos) ? payload.vinculos : [];
+  state.cotacoes = Array.isArray(payload.cotacoes) ? payload.cotacoes : [];
+  state.comparativoItens = Array.isArray(payload.comparativo) ? payload.comparativo : [];
+  reconstruirIndices();
+  marcarTodasSujas();
+  atualizarKpis();
+  renderizarViewAtiva();
+}
+
+async function carregarTudo(silencioso = false) {
+  if (!silencioso) {
+    const cache = lerCacheBootstrap();
+    if (cache && (cache.materiais?.length || cache.cotacoes?.length)) {
+      aplicarPayloadEstado(cache);
+    }
+  }
+
+  try {
+    const data = await apiJson("/bootstrap");
+    if (data && typeof data === "object") {
+      salvarCacheBootstrap(data);
+      aplicarPayloadEstado(data);
+    }
+  } catch (err) {
+    try {
+      const [mats, forns, vincs, cots, comp] = await Promise.all([
+        apiJson("/materiais").catch(() => []),
+        apiJson("/fornecedores").catch(() => []),
+        apiJson("/vinculos").catch(() => []),
+        apiJson("/cotacoes").catch(() => []),
+        apiJson("/comparativo").catch(() => [])
+      ]);
+      const fallback = { materiais: mats, fornecedores: forns, vinculos: vincs, cotacoes: cots, comparativo: comp };
+      salvarCacheBootstrap(fallback);
+      aplicarPayloadEstado(fallback);
+    } catch (e2) {
+      if (!silencioso) {
+        showToast(extrairMensagemErro(e2, "Erro ao carregar dados do servidor."), "error");
+      }
     }
   }
 }
 
-function marcarTodasViewsSujas() {
-  Object.keys(state.sujas).forEach((k) => {
-    state.sujas[k] = true;
-  });
-}
-
-function atualizarContadoresDashboard() {
+// ============================================================================
+// ATUALIZAÇÃO DE KPIS E SELECTS
+// ============================================================================
+function atualizarKpis() {
   const totalMat = state.materiais.length;
-  const validados = state.materiais.filter(
-    (m) => normalizarTextoBusca(m.status || "").includes("valid")
-  ).length;
-  const emRevisao = Math.max(totalMat - validados, 0);
   const totalForn = state.fornecedores.length;
+  const totalCot = state.cotacoes.length;
   const totalVinc = state.vinculos.length;
-  const totalCots = state.cotacoes.length;
+  const validados = state.materiais.filter(m => String(m.status || "").toLowerCase() === "validado").length;
+  const emRevisao = totalMat - validados;
 
-  const setTxt = (seletores, valor) => {
-    for (const sel of seletores) {
-      const el = $(sel);
-      if (el) el.textContent = String(valor);
-    }
+  const setTxt = (id, val) => {
+    const el = $(id);
+    if (el) el.textContent = String(val);
   };
 
-  setTxt(["#kpi-mat", "#resumo-materiais", "#kpi-total-materiais", "#stat-materiais", "#kpi-c-mat"], totalMat);
-  setTxt(["#kpi-c-val", "#kpi-validados", "#stat-validados"], validados);
-  setTxt(["#kpi-c-rev", "#kpi-revisao", "#stat-revisao"], emRevisao);
-  setTxt(["#kpi-forn", "#resumo-fornecedores", "#kpi-fornecedores", "#stat-fornecedores", "#kpi-c-forn"], totalForn);
-  setTxt(["#kpi-cot", "#resumo-cotacoes", "#kpi-cotacoes", "#stat-cotacoes"], totalCots);
-  setTxt(["#kpi-ax", "#resumo-vinculos", "#kpi-vinculos", "#stat-vinculos", "#kpi-c-vinc"], totalVinc);
+  setTxt("#kpi-mat", totalMat);
+  setTxt("#kpi-forn", totalForn);
+  setTxt("#kpi-cot", totalCot);
+  setTxt("#kpi-ax", totalVinc);
+
+  setTxt("#kpi-c-mat", totalMat);
+  setTxt("#kpi-c-val", validados);
+  setTxt("#kpi-c-rev", emRevisao);
+  setTxt("#kpi-c-forn", totalForn);
+  setTxt("#kpi-c-vinc", totalVinc);
 }
 
-function renderGestaoMateriais() {
-  const tbody = $("#tbody-gestao-materiais") || $("#tbody-materiais");
-  const listaCardsEl = $("#lista-gestao-mat");
-  if (!tbody && !listaCardsEl) return;
+function preencherSelectsGlobais() {
+  if (!state.sujas.selects) return;
+  state.sujas.selects = false;
 
-  const busca = normalizarSemAcentosRapido(
-    $("#busca-gestao-materiais")?.value || $("#busca-gestao-mat")?.value || ""
-  ).trim();
-  const statusFiltro = ($("#filtro-status-gestao-mat")?.value || "").trim().toLowerCase();
+  const selCat = $("#filtro-categoria");
+  if (selCat) {
+    const atual = selCat.value;
+    selCat.innerHTML = `<option value="">Todas as categorias</option>` +
+      state.indices.categorias.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+    selCat.value = atual;
+  }
 
-  const lista = state.materiais.filter((m) => {
-    if (statusFiltro && String(m.status || "Em revisão").toLowerCase() !== statusFiltro) {
-      return false;
+  const selMatFab = $("#filtro-material");
+  if (selMatFab) {
+    const atual = selMatFab.value;
+    selMatFab.innerHTML = `<option value="">Todos os materiais</option>` +
+      state.indices.materiaisFabricacao.map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
+    selMatFab.value = atual;
+  }
+
+  const opcoesMateriais = `<option value="">Selecione um material...</option>` +
+    state.materiais.map(m => {
+      const label = `${m.codigo ? `[${m.codigo}] ` : ""}${m.nome || m.descricao || ""}`;
+      return `<option value="${m.id}">${escapeHtml(label)}</option>`;
+    }).join("");
+
+  const opcoesFornecedores = `<option value="">Selecione um fornecedor...</option>` +
+    state.fornecedores.map(f => {
+      const label = f.razao_social || f.nome || f.nome_fantasia || `Fornecedor #${f.id}`;
+      return `<option value="${f.id}">${escapeHtml(label)}</option>`;
+    }).join("");
+
+  ["#vinc-mat-select", "#cot-item-mat"].forEach(sel => {
+    const el = $(sel);
+    if (el) {
+      const prev = el.value;
+      el.innerHTML = opcoesMateriais;
+      if (prev) el.value = prev;
     }
-    if (!busca) return true;
-    const blob =
-      state.indices.textoBuscaMateriais.get(Number(m.id)) ||
-      normalizarSemAcentosRapido(
-        `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${
-          m.categoria || ""
-        } ${m.fabricante || ""}`
-      );
-    return blob.includes(busca);
   });
 
-  if (listaCardsEl) {
-    if (!lista.length) {
-      listaCardsEl.innerHTML = `<div class="empty-state">Nenhum material encontrado na gestão.</div>`;
-    } else {
-      listaCardsEl.innerHTML = lista
-        .slice(0, 150)
-        .map((m) => {
-          const preco = resumoPrecoMaterial(m.id);
-          return `
-            <div class="mat-card" onclick="editarMaterialForm(${m.id})">
-              <div class="mat-card-top">
-                <span class="code-tag">${escapeHtml(m.codigo || "SEM CÓD.")}</span>
-                <span class="price-tag">${
-                  preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
-                }</span>
-              </div>
-              <div class="mat-card-title">${escapeHtml(m.nome || m.descricao || "—")}</div>
-              <div class="mat-card-meta">
-                ${escapeHtml(labelGrupoTecnico(m.categoria || m.grupo_tecnico))} • ${escapeHtml(
-            m.unidade || "UN"
-          )} • ${escapeHtml(m.status || "Em revisão")}
-              </div>
-            </div>`;
-        })
-        .join("");
+  ["#vinc-forn-select", "#cot-man-forn-select"].forEach(sel => {
+    const el = $(sel);
+    if (el) {
+      const prev = el.value;
+      el.innerHTML = opcoesFornecedores;
+      if (prev) el.value = prev;
     }
+  });
+
+  const vincTipo = $("#vinc-tipo-select");
+  if (vincTipo && !vincTipo.options.length) {
+    vincTipo.innerHTML = TIPOS_RELACAO_VINCULO.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join("");
   }
 
-  if (!tbody) return;
-
-  if (!lista.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Nenhum material encontrado na gestão.</td></tr>`;
-    return;
+  const novoStatus = $("#novo-mat-status");
+  if (novoStatus && !novoStatus.options.length) {
+    novoStatus.innerHTML = STATUS_OPCOES.map(s => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
   }
 
-  tbody.innerHTML = lista
-    .slice(0, 200)
-    .map((m) => {
-      const preco = resumoPrecoMaterial(m.id);
-      return `
-        <tr>
-          <td class="code-tag">${escapeHtml(m.codigo || "—")}</td>
-          <td>${escapeHtml(m.nome || m.descricao || "—")}</td>
-          <td>${escapeHtml(labelGrupoTecnico(m.categoria || m.grupo_tecnico))}</td>
-          <td>${escapeHtml(m.unidade || "UN")}</td>
-          <td class="price-tag">${
-            preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
-          }</td>
-          <td>
-            <button type="button" class="btn-secondary" onclick="editarMaterialForm(${m.id})">Editar</button>
-            <button type="button" class="btn-danger" onclick="excluirMaterial(${m.id})">Excluir</button>
-          </td>
-        </tr>`;
-    })
-    .join("");
+  const popularDatalistOuSelect = (selId, lista, placeholder = "—") => {
+    const el = $(selId);
+    if (!el) return;
+    el.innerHTML = `<option value="">${placeholder}</option>` +
+      lista.map(v => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
+  };
+
+  popularDatalistOuSelect("#novo-mat-cat", state.indices.categorias, "Selecione ou deixe automático");
+  popularDatalistOuSelect("#novo-mat-fab", ["PVC", "PEAD", "Ferro Fundido", "Aço Carbono", "Aço Inox", "Bronze", "Latão", "PP"], "Selecione...");
+  popularDatalistOuSelect("#novo-mat-conex", ["JEI", "JGS", "Flangeado", "Roscável", "Soldável", "Ponta e Bolsa", "PB"], "Selecione...");
+  popularDatalistOuSelect("#novo-mat-ac", ["Manual", "Volante", "Alavanca", "Atuador Elétrico", "Pneumático", "Automático"], "Selecione...");
+  popularDatalistOuSelect("#novo-mat-aplic", ["Água", "Esgoto", "Drenagem", "Incêndio", "Industrial"], "Selecione...");
 }
 
-window.editarMaterialForm = function (id) {
-  const m =
-    state.indices.materiaisPorId.get(Number(id)) ||
-    state.materiais.find((x) => Number(x.id) === Number(id));
-  if (!m) return;
+// ============================================================================
+// NAVEGAÇÃO ENTRE VIEWS E SUB-ABAS
+// ============================================================================
+function trocarView(viewName) {
+  state.viewAtual = viewName;
+  $$(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.view === viewName));
+  $$(".view").forEach(v => v.classList.remove("active"));
 
-  const editContainer = $("#form-edicao-mat-container");
-  if (editContainer) {
-    editContainer.innerHTML = `
-      <h3>Editar Material #${escapeHtml(m.id)}</h3>
-      <form id="form-editar-material-inline" class="form-grid" data-edit-id="${escapeHtml(m.id)}">
-        <label>Descrição * <input type="text" name="descricao" value="${escapeHtml(
-          m.nome || m.descricao || ""
-        )}" required /></label>
-        <label>Código CAJ <input type="text" name="codigo" value="${escapeHtml(
-          m.codigo || ""
-        )}" /></label>
-        <label>Unidade <input type="text" name="unidade" value="${escapeHtml(
-          m.unidade || "UN"
-        )}" /></label>
-        <label>Status
-          <select name="status">
-            <option value="Em revisão" ${
-              (m.status || "Em revisão") === "Em revisão" ? "selected" : ""
-            }>Em revisão</option>
-            <option value="Validado" ${m.status === "Validado" ? "selected" : ""}>Validado</option>
-            <option value="Inativo" ${m.status === "Inativo" ? "selected" : ""}>Inativo</option>
-          </select>
-        </label>
-        <label class="span-2">Especificação / Observações
-          <textarea name="especificacao" rows="3">${escapeHtml(
-            m.especificacao || m.descricao_tecnica || ""
-          )}</textarea>
-        </label>
-        <button type="submit" class="btn-primary span-2">💾 Salvar alterações</button>
-      </form>
-      <div class="danger-zone">
-        <button type="button" class="btn-danger" onclick="excluirMaterial(${m.id})">🗑️ Excluir material</button>
-      </div>`;
-
-    $("#form-editar-material-inline")?.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const fd = new FormData(ev.currentTarget);
-      const nomeEdit = String(fd.get("descricao") || "").trim();
-      if (!nomeEdit) {
-        showToast("Informe a descrição do material.", "warning");
-        return;
-      }
-      try {
-        await apiRequest(`/materiais/${m.id}`, {
-          method: "PUT",
-          body: JSON.stringify({
-            codigo: String(fd.get("codigo") || "").trim() || null,
-            nome: nomeEdit,
-            descricao: nomeEdit,
-            unidade: String(fd.get("unidade") || "UN").trim() || "UN",
-            status: String(fd.get("status") || "Em revisão").trim(),
-            especificacao: String(fd.get("especificacao") || "").trim() || null
-          })
-        });
-        showToast("Material atualizado com sucesso.", "success");
-        await carregarTudo({ forcarRede: true });
-      } catch (err) {
-        showToast(`Erro ao atualizar material: ${err.message}`, "error");
-      }
-    });
-  }
-
-  if ($("#mat-edit-id")) $("#mat-edit-id").value = m.id;
-  if ($("#mat-codigo")) $("#mat-codigo").value = m.codigo || "";
-  if ($("#mat-nome")) $("#mat-nome").value = m.nome || m.descricao || "";
-  if ($("#mat-unidade")) $("#mat-unidade").value = m.unidade || "UN";
-  if ($("#mat-categoria")) {
-    $("#mat-categoria").value = m.categoria || m.grupo_tecnico || "";
-  }
-  if ($("#mat-especificacao")) {
-    $("#mat-especificacao").value = m.especificacao || m.descricao_tecnica || "";
-  }
-  if ($("#mat-status")) $("#mat-status").value = m.status || "Em revisão";
-
-  $("#mat-nome")?.focus();
-  showToast(`Editando material #${m.id}`, "info");
-};
-
-window.excluirMaterial = async function (id) {
-  try {
-    await apiRequest(`/materiais/${id}`, { method: "DELETE" });
-    showToast("Material excluído.", "success");
-    await carregarTudo({ forcarRede: true });
-  } catch (err) {
-    showToast(`Erro ao excluir material: ${err.message}`, "error");
-  }
-};
-
-function atualizarSelectsGlobais() {
-  const matOptions = state.materiais
-    .map(
-      (m) =>
-        `<option value="${m.id}">${escapeHtml(m.codigo ? `[${m.codigo}] ` : "")}${escapeHtml(
-          m.nome || m.descricao
-        )}</option>`
-    )
-    .join("");
-
-  const fornOptions = state.fornecedores
-    .map(
-      (f) => `<option value="${f.id}">${escapeHtml(f.razao_social || f.nome)}</option>`
-    )
-    .join("");
-
-  if ($("#vinc-mat-select")) {
-    $("#vinc-mat-select").innerHTML = `<option value="">Selecione o material...</option>${matOptions}`;
-  }
-  if ($("#vinc-forn-select")) {
-    $("#vinc-forn-select").innerHTML = `<option value="">Selecione o fornecedor...</option>${fornOptions}`;
-  }
-  if ($("#vinc-mat")) {
-    $("#vinc-mat").innerHTML = `<option value="">Selecione o material...</option>${matOptions}`;
-  }
-  if ($("#vinc-forn")) {
-    $("#vinc-forn").innerHTML = `<option value="">Selecione o fornecedor...</option>${fornOptions}`;
-  }
-  if ($("#cot-man-forn-select")) {
-    $("#cot-man-forn-select").innerHTML = `<option value="">Selecione ou digite no campo...</option>${fornOptions}`;
-  }
-  if ($("#cot-forn")) {
-    $("#cot-forn").innerHTML = `<option value="">Selecione ou digite no campo...</option>${fornOptions}`;
-  }
-  if ($("#cot-item-mat")) {
-    $("#cot-item-mat").innerHTML = `<option value="">(Avulso / Criar automático)</option>${matOptions}`;
-  }
-
-  const catSel = $("#filtro-categoria") || $("#filtro-cat");
-  if (catSel) {
-    const atual = catSel.value;
-    const cats = new Set();
-    for (const m of state.materiais) {
-      if (m.categoria) cats.add(m.categoria);
-      if (m.grupo_tecnico) cats.add(m.grupo_tecnico);
+  const alvo = $(`#view-${viewName}`);
+  if (alvo) {
+    alvo.classList.add("active");
+  } else {
+    const ph = $("#view-placeholder");
+    if (ph) {
+      ph.classList.add("active");
+      const tit = $("#placeholder-titulo");
+      if (tit) tit.textContent = "Módulo em desenvolvimento";
     }
-    catSel.innerHTML =
-      `<option value="">Todas as categorias</option>` +
-      Array.from(cats)
-        .sort()
-        .map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(labelGrupoTecnico(c))}</option>`)
-        .join("");
-    if (atual) catSel.value = atual;
   }
-
-  const fabSel = $("#filtro-material");
-  if (fabSel) {
-    const atualFab = fabSel.value;
-    const fabs = new Set();
-    for (const m of state.materiais) {
-      if (m.material_fabricacao) fabs.add(String(m.material_fabricacao).trim());
-      if (m.fabricante) fabs.add(String(m.fabricante).trim());
-    }
-    fabSel.innerHTML =
-      `<option value="">Todos os materiais</option>` +
-      Array.from(fabs)
-        .filter(Boolean)
-        .sort((a, b) => a.localeCompare(b, "pt-BR"))
-        .map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`)
-        .join("");
-    if (atualFab) fabSel.value = atualFab;
-  }
+  renderizarViewAtiva();
 }
 
-function renderizarViewsNecessarias(viewAlvo = state.viewAtual) {
-  atualizarContadoresDashboard();
-
-  if (state.sujas.selects) {
-    atualizarSelectsGlobais();
-    state.sujas.selects = false;
-  }
-
-  const v = String(viewAlvo || "catalogo").toLowerCase();
-
-  if (
-    (v === "catalogo" || v === "inicio" || v === "dashboard" || v === "") &&
-    state.sujas.catalogo
-  ) {
+function renderizarViewAtiva() {
+  preencherSelectsGlobais();
+  if (state.viewAtual === "catalogo") {
     renderCatalogo();
-    state.sujas.catalogo = false;
-  }
-
-  if (
-    v === "cadastros" ||
-    v === "materiais" ||
-    v === "fornecedores" ||
-    v === "vinculos"
-  ) {
-    if (typeof renderGestaoMateriais === "function") {
-      renderGestaoMateriais();
-    }
-    if (typeof renderGestaoFornecedores === "function") {
-      renderGestaoFornecedores();
-    }
-    if (typeof renderVinculos === "function") {
-      renderVinculos();
-    }
-    state.sujas.gestaoMateriais = false;
-    state.sujas.gestaoFornecedores = false;
-    state.sujas.vinculos = false;
-  }
-
-  if (v === "cotacoes" || v === "historico") {
+  } else if (state.viewAtual === "cadastros") {
+    renderGestaoMateriais();
+    renderGestaoFornecedores();
+    renderVinculos();
+  } else if (state.viewAtual === "cotacoes") {
     renderHistoricoCotacoes();
-    state.sujas.historicoCotacoes = false;
-  }
-
-  if (v === "comparativo") {
-    renderComparativoGeral();
-    state.sujas.comparativo = false;
   }
 }
 
-function aplicarDadosNoEstado(dados) {
-  state.materiais = Array.isArray(dados?.materiais) ? dados.materiais : [];
-  state.fornecedores = Array.isArray(dados?.fornecedores) ? dados.fornecedores : [];
-  state.vinculos = Array.isArray(dados?.vinculos) ? dados.vinculos : [];
-  state.cotacoes = Array.isArray(dados?.cotacoes) ? dados.cotacoes : [];
-  state.comparativoItens = Array.isArray(dados?.comparativo) ? dados.comparativo : [];
+// ============================================================================
+// 1. PESQUISA & CATÁLOGO TÉCNICO
+// ============================================================================
+function filtrarMateriaisCatalogo() {
+  const termo = String($("#filtro-busca")?.value || "").trim().toLowerCase();
+  const cat = String($("#filtro-categoria")?.value || "").trim();
+  const matFab = String($("#filtro-material")?.value || "").trim();
+  const status = String($("#filtro-status")?.value || "").trim();
+  const ordem = String($("#filtro-ordem")?.value || "codigo");
 
-  reconstruirIndices();
-  marcarTodasViewsSujas();
-
-  requestAnimationFrame(() => {
-    try {
-      renderizarViewsNecessarias(state.viewAtual);
-    } catch (err) {
-      console.error("[Central] Falha ao renderizar views:", err);
+  let lista = state.materiais.filter(m => {
+    if (cat && String(m.categoria || m.grupo_tecnico || "").trim() !== cat) return false;
+    if (matFab && String(m.material_fabricacao || "").trim() !== matFab) return false;
+    if (status && String(m.status || "").trim() !== status) return false;
+    if (termo) {
+      const blob = [
+        m.codigo, m.nome, m.descricao, m.categoria, m.dn, m.pn, m.de,
+        m.fabricante, m.modelo, m.material_fabricacao, m.aplicacao, m.especificacao
+      ].join(" ").toLowerCase();
+      if (!blob.includes(termo)) return false;
     }
+    return true;
   });
-}
 
-async function carregarTudo({ forcarRede = false } = {}) {
-  let exibiuCache = false;
-  if (!forcarRede) {
-    try {
-      const cachedRaw = localStorage.getItem(CACHE_BOOTSTRAP_KEY);
-      if (cachedRaw) {
-        const cached = JSON.parse(cachedRaw);
-        if (cached && typeof cached === "object") {
-          aplicarDadosNoEstado(cached);
-          exibiuCache = true;
-        }
-      }
-    } catch {
-      // Ignora cache corrompido
-    }
-  }
-
-  try {
-    const boot = await apiRequest("/bootstrap", {}, 1);
-    aplicarDadosNoEstado(boot);
-    try {
-      localStorage.setItem(CACHE_BOOTSTRAP_KEY, JSON.stringify(boot));
-    } catch {
-      // Ignora limite de quota
-    }
-  } catch (err) {
-    try {
-      const [materiais, fornecedores, vinculos, cotacoes, comparativo] = await Promise.all([
-        apiRequest("/materiais", {}, 1),
-        apiRequest("/fornecedores", {}, 1),
-        apiRequest("/vinculos", {}, 1),
-        apiRequest("/cotacoes", {}, 1),
-        apiRequest("/comparativo", {}, 1)
-      ]);
-      const fallbackData = { materiais, fornecedores, vinculos, cotacoes, comparativo };
-      aplicarDadosNoEstado(fallbackData);
-      try {
-        localStorage.setItem(CACHE_BOOTSTRAP_KEY, JSON.stringify(fallbackData));
-      } catch {
-        // Ignora limite de quota
-      }
-    } catch (errFallback) {
-      if (!exibiuCache && $("#contador-resultados")) {
-        $("#contador-resultados").textContent = "Erro ao carregar materiais.";
-      }
-      showToast(`Erro ao carregar dados: ${errFallback.message || err.message}`, "error");
-    }
-  }
-}
-
-function getMateriaisFiltrados() {
-  const busca = normalizarSemAcentosRapido(
-    $("#filtro-busca")?.value || $("#busca-catalogo")?.value || ""
-  ).trim();
-  const cat = ($("#filtro-categoria")?.value || $("#filtro-cat")?.value || "").trim().toLowerCase();
-  const fabFiltro = ($("#filtro-material")?.value || "").trim().toLowerCase();
-  const aplic = ($("#filtro-aplicacao")?.value || "").trim().toLowerCase();
-  const status = ($("#filtro-status")?.value || "").trim().toLowerCase();
-  const apenasCotados = Boolean($("#filtro-so-cotados")?.checked);
-  const ordem = ($("#filtro-ordem")?.value || $("#ordem-catalogo")?.value || "codigo").trim();
-
-  const chaveAtual = `${state.materiais.length}|${busca}|${cat}|${fabFiltro}|${aplic}|${status}|${apenasCotados}|${ordem}`;
-  if (state.cacheFiltro.chave === chaveAtual) {
-    return state.cacheFiltro.lista;
-  }
-
-  const filtrados = [];
-
-  for (const m of state.materiais) {
-    if (cat && String(m.categoria || m.grupo_tecnico || "").toLowerCase() !== cat) continue;
-    if (fabFiltro) {
-      const mFab = String(m.material_fabricacao || m.fabricante || "").trim().toLowerCase();
-      if (mFab !== fabFiltro) continue;
-    }
-    if (status && String(m.status || "Em revisão").toLowerCase() !== status) continue;
-
-    if (aplic) {
-      const apps = detectarAplicacaoMaterial(m).map((a) => a.toLowerCase());
-      if (!apps.includes(aplic)) continue;
-    }
-
-    if (apenasCotados) {
-      const p = resumoPrecoMaterial(m.id);
-      if (p.qtdCots === 0) continue;
-    }
-
-    if (busca) {
-      const blob =
-        state.indices.textoBuscaMateriais.get(Number(m.id)) ||
-        normalizarSemAcentosRapido(
-          `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.especificacao || ""} ${m.fabricante || ""} ${m.material_fabricacao || ""} ${m.modelo || ""} ${m.dn || ""} ${m.pn || ""} ${m.aplicacao || ""}`
-        );
-      if (!blob.includes(busca)) continue;
-    }
-
-    filtrados.push(m);
-  }
-
-  filtrados.sort((a, b) => {
-    if (ordem === "descricao_asc" || ordem === "nome_asc") {
-      return String(a.nome || a.descricao || "").localeCompare(
-        String(b.nome || b.descricao || ""),
-        "pt-BR"
-      );
+  lista.sort((a, b) => {
+    if (ordem === "descricao_asc") {
+      return String(a.nome || a.descricao || "").localeCompare(String(b.nome || b.descricao || ""), "pt-BR");
     }
     if (ordem === "descricao_desc") {
-      return String(b.nome || b.descricao || "").localeCompare(
-        String(a.nome || a.descricao || ""),
-        "pt-BR"
-      );
+      return String(b.nome || b.descricao || "").localeCompare(String(a.nome || a.descricao || ""), "pt-BR");
     }
     if (ordem === "categoria") {
-      return String(a.categoria || a.grupo_tecnico || "").localeCompare(
-        String(b.categoria || b.grupo_tecnico || ""),
-        "pt-BR"
-      );
+      return String(a.categoria || "").localeCompare(String(b.categoria || ""), "pt-BR");
     }
     if (ordem === "dn") {
-      return String(a.dn || "").localeCompare(String(b.dn || ""), "pt-BR", { numeric: true });
-    }
-    if (ordem === "menor_preco") {
-      const pa = resumoPrecoMaterial(a.id).menorPreco ?? Infinity;
-      const pb = resumoPrecoMaterial(b.id).menorPreco ?? Infinity;
-      return pa - pb;
+      return (parseFloat(a.dn) || 999999) - (parseFloat(b.dn) || 999999);
     }
     if (ordem === "recentes") {
-      return Number(b.id || 0) - Number(a.id || 0);
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
     }
-    return String(a.codigo || "").localeCompare(String(b.codigo || ""), "pt-BR", {
-      numeric: true
-    });
+    const ca = String(a.codigo || "");
+    const cb = String(b.codigo || "");
+    const na = parseFloat(ca);
+    const nb = parseFloat(cb);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb;
+    return ca.localeCompare(cb, "pt-BR");
   });
 
-  state.cacheFiltro.chave = chaveAtual;
-  state.cacheFiltro.lista = filtrados;
-  return filtrados;
-}
-
-function montarCardMaterialHtml(m) {
-  const preco = resumoPrecoMaterial(m.id);
-  const apps = detectarAplicacaoMaterial(m);
-  const specs = [
-    m.dn ? `DN ${m.dn}` : "",
-    m.pn ? `PN ${m.pn}` : "",
-    m.fabricante ? m.fabricante : ""
-  ]
-    .filter(Boolean)
-    .join(" • ");
-
-  const sel = state.materialSelecionado && Number(state.materialSelecionado.id) === Number(m.id);
-  const validado = normalizarSemAcentosRapido(m.status || "").includes("valid");
-
-  return `
-    <article onclick="abrirDetalheMaterial(${m.id})" class="mat-card ${sel ? "selected" : ""}">
-      <div>
-        <div class="mat-card-top">
-          <span class="code-tag">${escapeHtml(m.codigo || "SEM CÓDIGO")}</span>
-          <span class="status-badge ${validado ? "validado" : ""}">${escapeHtml(
-            m.status || "Em revisão"
-          )}</span>
-        </div>
-
-        <h3 class="mat-card-title">${escapeHtml(m.nome || m.descricao || "Material sem descrição")}</h3>
-
-        <p class="mat-card-meta">${escapeHtml(
-          specs || labelGrupoTecnico(m.categoria || m.grupo_tecnico)
-        )}</p>
-
-        ${
-          apps.length
-            ? `<div class="pills">${apps
-                .map((a) => `<span class="pill">${escapeHtml(a)}</span>`)
-                .join("")}</div>`
-            : ""
-        }
-      </div>
-
-      <div class="mat-card-footer">
-        <div>
-          <div class="mat-card-meta">Menor Preço (${escapeHtml(m.unidade || "UN")})</div>
-          <div class="price-tag">${
-            preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Não cotado"
-          }</div>
-        </div>
-        <div style="text-align:right;">
-          <div class="mat-card-meta" title="${escapeHtml(preco.melhorFornecedor)}">${escapeHtml(
-            preco.melhorFornecedor
-          )}</div>
-          <div class="mat-card-meta">${preco.qtdCots} cotação(ões)</div>
-        </div>
-      </div>
-    </article>`;
-}
-
-function montarLinhaTabelaMaterialHtml(m) {
-  const preco = resumoPrecoMaterial(m.id);
-  const sel = state.materialSelecionado && Number(state.materialSelecionado.id) === Number(m.id);
-  return `
-    <tr onclick="abrirDetalheMaterial(${m.id})" class="${sel ? "selected" : ""}">
-      <td class="code-tag">${escapeHtml(m.codigo || "—")}</td>
-      <td>${escapeHtml(m.nome || m.descricao || "Sem nome")}</td>
-      <td>${escapeHtml(labelGrupoTecnico(m.categoria || m.grupo_tecnico))}</td>
-      <td>${escapeHtml(m.unidade || "UN")}</td>
-      <td class="price-tag">${
-        preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
-      }</td>
-      <td>${escapeHtml(preco.melhorFornecedor)}</td>
-      <td>${escapeHtml(m.status || "Em revisão")}</td>
-    </tr>`;
+  return lista;
 }
 
 function renderCatalogo() {
-  const token = ++state.renderToken;
-  const tamSel = Number($("#filtro-tamanho")?.value || 0);
-  if (tamSel > 0) {
-    state.itensPorPagina = tamSel;
-  }
+  const filtrados = filtrarMateriaisCatalogo();
+  const tam = Number($("#filtro-tamanho")?.value || 50) || 50;
+  state.itensPorPagina = tam;
 
-  const lista = getMateriaisFiltrados();
-  const total = lista.length;
-  const totalPaginas = Math.max(1, Math.ceil(total / state.itensPorPagina));
+  const totalItens = filtrados.length;
+  const totalPaginas = Math.max(1, Math.ceil(totalItens / tam));
   if (state.paginaAtual > totalPaginas) state.paginaAtual = totalPaginas;
   if (state.paginaAtual < 1) state.paginaAtual = 1;
 
-  const inicio = (state.paginaAtual - 1) * state.itensPorPagina;
-  const paginaItens = lista.slice(inicio, inicio + state.itensPorPagina);
+  const inicio = (state.paginaAtual - 1) * tam;
+  const fim = Math.min(inicio + tam, totalItens);
+  const paginaItens = filtrados.slice(inicio, fim);
 
-  const contador = $("#contador-resultados") || $("#catalogo-contador");
+  const contador = $("#contador-resultados");
   if (contador) {
-    contador.textContent =
-      total === 0
-        ? "Nenhum material encontrado com os filtros atuais."
-        : `Exibindo ${inicio + 1}–${Math.min(inicio + paginaItens.length, total)} de ${total} materiais`;
+    contador.textContent = totalItens
+      ? `Exibindo ${inicio + 1}–${fim} de ${totalItens} materiais`
+      : "Nenhum material encontrado com os filtros atuais";
   }
 
-  const pagInfo = $("#info-pagina") || $("#paginacao-info");
-  if (pagInfo) pagInfo.textContent = `Página ${state.paginaAtual} de ${totalPaginas}`;
+  const infoPag = $("#info-pagina");
+  if (infoPag) infoPag.textContent = `Página ${state.paginaAtual} de ${totalPaginas}`;
+  if ($("#btn-pag-ant")) $("#btn-pag-ant").disabled = state.paginaAtual <= 1;
+  if ($("#btn-pag-prox")) $("#btn-pag-prox").disabled = state.paginaAtual >= totalPaginas;
 
-  const btnPrev = $("#btn-pag-ant") || $("#btn-pag-prev");
-  const btnNext = $("#btn-pag-prox") || $("#btn-pag-next");
-  if (btnPrev) btnPrev.disabled = state.paginaAtual <= 1;
-  if (btnNext) btnNext.disabled = state.paginaAtual >= totalPaginas;
+  const cardsEl = $("#lista-cards");
+  const tabelaWrap = $("#lista-tabela");
+  const tbodyEl = $("#tabela-tbody");
 
-  const gridEl = $("#lista-cards") || $("#catalogo-grid");
-  const tableWrapEl = $("#lista-tabela") || $("#catalogo-tabela-wrap");
-  const tbodyEl = $("#tabela-tbody") || $("#tbody-catalogo");
-
-  if (!paginaItens.length) {
-    const vazioHtml = `<div class="empty-state">Nenhum material corresponde ao filtro selecionado.</div>`;
-    if (gridEl) gridEl.innerHTML = vazioHtml;
-    if (tbodyEl) {
-      tbodyEl.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum material encontrado.</td></tr>`;
+  if (state.modoVisualizacao === "cards") {
+    cardsEl?.classList.remove("hidden");
+    tabelaWrap?.classList.add("hidden");
+    if (cardsEl) {
+      if (!paginaItens.length) {
+        cardsEl.innerHTML = `<div class="empty-state span-2">Nenhum material cadastrado ou correspondente ao filtro.</div>`;
+      } else {
+        cardsEl.innerHTML = paginaItens.map(m => {
+          const resumo = state.indices.resumoPrecoPorMaterialId.get(Number(m.id));
+          const isSel = Number(state.materialSelecionado) === Number(m.id);
+          const statusCls = String(m.status || "").toLowerCase() === "validado" ? "validado" : "";
+          return `
+            <article class="mat-card ${isSel ? "selected" : ""}" data-mat-id="${m.id}">
+              <div>
+                <div class="mat-card-top">
+                  <span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span>
+                  <span class="status-badge ${statusCls}">${escapeHtml(m.status || "Em revisão")}</span>
+                </div>
+                <div class="mat-card-title">${escapeHtml(m.nome || m.descricao || "")}</div>
+                <div class="mat-card-meta">${escapeHtml(m.categoria || "Sem categoria")}${m.aplicacao ? ` • ${escapeHtml(m.aplicacao)}` : ""}</div>
+              </div>
+              <div class="mat-card-footer">
+                <div>
+                  <span class="muted-text" style="font-size:0.74rem;display:block;">Menor Preço (${escapeHtml(m.unidade || "UN")})</span>
+                  <span class="price-tag">${resumo ? fmtMoeda(resumo.menorPreco) : "Não cotado"}</span>
+                </div>
+                <div style="text-align:right;">
+                  <span class="muted-text" style="font-size:0.74rem;display:block;">${escapeHtml(resumo?.melhorFornecedor || "—")}</span>
+                  <span class="muted-text" style="font-size:0.74rem;">${resumo?.qtdCotacoes || 0} cotação(ões)</span>
+                </div>
+              </div>
+            </article>
+          `;
+        }).join("");
+      }
     }
+  } else {
+    cardsEl?.classList.add("hidden");
+    tabelaWrap?.classList.remove("hidden");
+    if (tbodyEl) {
+      if (!paginaItens.length) {
+        tbodyEl.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum material encontrado.</td></tr>`;
+      } else {
+        tbodyEl.innerHTML = paginaItens.map(m => {
+          const resumo = state.indices.resumoPrecoPorMaterialId.get(Number(m.id));
+          const isSel = Number(state.materialSelecionado) === Number(m.id);
+          return `
+            <tr class="${isSel ? "selected" : ""}" data-mat-id="${m.id}">
+              <td><strong>${escapeHtml(m.codigo || `#${m.id}`)}</strong></td>
+              <td>${escapeHtml(m.nome || m.descricao || "")}</td>
+              <td>${escapeHtml(m.material_fabricacao || m.categoria || "—")}</td>
+              <td class="price-tag">${resumo ? fmtMoeda(resumo.menorPreco) : "Não cotado"}</td>
+              <td>${escapeHtml(resumo?.melhorFornecedor || "—")}</td>
+              <td>${resumo?.qtdCotacoes || 0}</td>
+              <td>${escapeHtml(m.status || "Em revisão")}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+  }
+
+  renderDetalheMaterial();
+}
+
+function renderDetalheMaterial() {
+  const painel = $("#painel-detalhe");
+  if (!painel) return;
+  const mat = state.indices.materiaisPorId.get(Number(state.materialSelecionado));
+  if (!mat) {
+    painel.innerHTML = `<div class="empty-state">Selecione um material na lista ao lado para ver os detalhes.</div>`;
     return;
   }
 
-  const emTabela = state.modoVisualizacao === "tabela" && tableWrapEl && tbodyEl;
-  const alvoContainer = emTabela ? tbodyEl : gridEl;
-  if (!alvoContainer) return;
+  const resumo = state.indices.resumoPrecoPorMaterialId.get(Number(mat.id));
+  const cotsItem = state.indices.itensPorMaterialId.get(Number(mat.id)) || [];
 
-  if (emTabela) {
-    if (gridEl) gridEl.classList.add("hidden");
-    tableWrapEl.classList.remove("hidden");
-  } else {
-    if (tableWrapEl) tableWrapEl.classList.add("hidden");
-    if (gridEl) gridEl.classList.remove("hidden");
-  }
+  painel.innerHTML = `
+    <div class="detalhe-header">
+      <div>
+        <span class="code-tag">${escapeHtml(mat.codigo || `#${mat.id}`)}</span>
+        <h3>${escapeHtml(mat.nome || mat.descricao || "")}</h3>
+        <p class="muted-text">${escapeHtml(mat.descricao_tecnica || mat.especificacao || mat.descricao || "")}</p>
+      </div>
+      <span class="status-badge ${String(mat.status || "").toLowerCase() === "validado" ? "validado" : ""}">${escapeHtml(mat.status || "Em revisão")}</span>
+    </div>
 
-  const tamanhoLote = 25;
-  const primeiroLote = paginaItens.slice(0, tamanhoLote);
-  alvoContainer.innerHTML = primeiroLote
-    .map((m) => (emTabela ? montarLinhaTabelaMaterialHtml(m) : montarCardMaterialHtml(m)))
-    .join("");
+    <div class="detalhe-specs">
+      <div><strong>Código:</strong> ${escapeHtml(mat.codigo || "—")}</div>
+      <div><strong>Unidade:</strong> ${escapeHtml(mat.unidade || "UN")}</div>
+      <div><strong>Categoria:</strong> ${escapeHtml(mat.categoria || "—")}</div>
+      <div><strong>Aplicação:</strong> ${escapeHtml(mat.aplicacao || "—")}</div>
+      <div><strong>DN / PN / DE:</strong> ${escapeHtml([mat.dn && `DN ${mat.dn}`, mat.pn && `PN ${mat.pn}`, mat.de && `DE ${mat.de}`].filter(Boolean).join(" • ") || "—")}</div>
+      <div><strong>Fabricante:</strong> ${escapeHtml(mat.fabricante || "—")}</div>
+    </div>
 
-  if (paginaItens.length <= tamanhoLote) return;
+    <div class="detalhe-preco">
+      <div>
+        <span>Menor Preço</span>
+        <strong class="price-tag">${resumo ? fmtMoeda(resumo.menorPreco) : "Sem cotação"}</strong>
+      </div>
+      <div>
+        <span>Melhor Fornecedor</span>
+        <strong>${escapeHtml(resumo?.melhorFornecedor || "—")}</strong>
+      </div>
+    </div>
 
-  let cursor = tamanhoLote;
-  const inserirProximoLote = () => {
-    if (token !== state.renderToken) return;
-    const pedaco = paginaItens.slice(cursor, cursor + tamanhoLote);
-    if (!pedaco.length) return;
-    const htmlLote = pedaco
-      .map((m) => (emTabela ? montarLinhaTabelaMaterialHtml(m) : montarCardMaterialHtml(m)))
-      .join("");
-    alvoContainer.insertAdjacentHTML("beforeend", htmlLote);
-    cursor += tamanhoLote;
-    if (cursor < paginaItens.length) {
-      requestAnimationFrame(inserirProximoLote);
-    }
-  };
-
-  requestAnimationFrame(inserirProximoLote);
+    <div class="detalhe-cots">
+      <h4>Histórico de Cotações (${cotsItem.length})</h4>
+      ${cotsItem.length ? `
+        <ul>
+          ${cotsItem.map(c => `
+            <li class="card" style="padding:0.55rem 0.7rem;">
+              <div style="display:flex;justify-content:space-between;gap:0.5rem;">
+                <strong>${escapeHtml(c.fornecedor_nome || "Fornecedor")}</strong>
+                <span class="price-tag">${fmtMoeda(c.valor_unitario ?? c.preco_unitario)}</span>
+              </div>
+              <div class="muted-text" style="font-size:0.76rem;">
+                Cotação ${escapeHtml(c.cotacao_numero || `#${c.cotacao_id}`)} • Qtd: ${c.quantidade || 1} ${escapeHtml(c.unidade || "UN")} • Data: ${escapeHtml(c.data_emissao || "—")}
+              </div>
+            </li>
+          `).join("")}
+        </ul>
+      ` : `<p class="muted-text">Nenhuma cotação registrada para este material.</p>`}
+    </div>
+  `;
 }
 
-window.abrirDetalheMaterial = function (materialId) {
-  const mat =
-    state.indices.materiaisPorId.get(Number(materialId)) ||
-    state.materiais.find((m) => Number(m.id) === Number(materialId));
-  if (!mat) return;
-  const idAnterior = state.materialSelecionado?.id;
-  state.materialSelecionado = mat;
+// ============================================================================
+// 2. GESTÃO DE MATERIAIS, FORNECEDORES & VÍNCULOS
+// ============================================================================
+function renderGestaoMateriais() {
+  const listaEl = $("#lista-gestao-mat");
+  if (!listaEl) return;
 
-  const painelIndex = $("#painel-detalhe");
-  if (painelIndex) {
-    const preco = resumoPrecoMaterial(mat.id);
-    const cotsMat = state.indices.itensPorMaterialId.get(Number(mat.id)) || [];
-    const specsLista = [
-      mat.codigo ? `<strong>Código:</strong> ${escapeHtml(mat.codigo)}` : "",
-      `<strong>Unidade:</strong> ${escapeHtml(mat.unidade || "UN")}`,
-      `<strong>Categoria:</strong> ${escapeHtml(labelGrupoTecnico(mat.categoria || mat.grupo_tecnico))}`,
-      mat.material_fabricacao ? `<strong>Material:</strong> ${escapeHtml(mat.material_fabricacao)}` : "",
-      mat.dn ? `<strong>DN:</strong> ${escapeHtml(mat.dn)}` : "",
-      mat.pn ? `<strong>PN:</strong> ${escapeHtml(mat.pn)}` : "",
-      mat.fabricante ? `<strong>Fabricante:</strong> ${escapeHtml(mat.fabricante)}` : "",
-      `<strong>Status:</strong> ${escapeHtml(mat.status || "Em revisão")}`
-    ].filter(Boolean);
+  const busca = String($("#busca-gestao-mat")?.value || "").trim().toLowerCase();
+  const st = String($("#filtro-status-gestao-mat")?.value || "").trim();
 
-    painelIndex.innerHTML = `
-      <div class="detalhe-header">
-        <span class="code-tag">${escapeHtml(mat.codigo || "SEM CÓDIGO")}</span>
-        <h3>${escapeHtml(mat.nome || mat.descricao || "Material")}</h3>
-        <p class="muted-text">${escapeHtml(
-          mat.especificacao || mat.descricao_tecnica || mat.descricao || ""
-        )}</p>
-      </div>
-      <div class="detalhe-specs">
-        ${specsLista.map((s) => `<div class="spec-item">${s}</div>`).join("")}
-      </div>
-      <div class="detalhe-preco">
-        <div><span>Menor Preço</span><strong class="price-tag">${
-          preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
-        }</strong></div>
-        <div><span>Melhor Fornecedor</span><strong>${escapeHtml(preco.melhorFornecedor)}</strong></div>
-      </div>
-      <div class="detalhe-cots">
-        <h4>Histórico de Cotações (${cotsMat.length})</h4>
-        ${
-          cotsMat.length
-            ? `<ul>${cotsMat
-                .map(
-                  (it) =>
-                    `<li><strong>${escapeHtml(it.fornecedor_nome || "—")}</strong>: ${formatBRL(
-                      it.valor_unitario ?? it.preco_unitario ?? 0
-                    )} (${escapeHtml(formatDateBR(it.data_emissao))})</li>`
-                )
-                .join("")}</ul>`
-            : `<p class="muted-text">Nenhuma cotação registrada para este material.</p>`
-        }
-      </div>
-    `;
+  const filtrados = state.materiais.filter(m => {
+    if (st && String(m.status || "").trim() !== st) return false;
+    if (busca) {
+      const blob = `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.dn || ""} ${m.material_fabricacao || ""}`.toLowerCase();
+      if (!blob.includes(busca)) return false;
+    }
+    return true;
+  }).slice(0, 120);
+
+  if (!filtrados.length) {
+    listaEl.innerHTML = `<div class="empty-state span-2">Nenhum material encontrado.</div>`;
+    return;
   }
 
-  if (Number(idAnterior) !== Number(mat.id)) {
-    renderCatalogo();
-  }
-};
+  listaEl.innerHTML = filtrados.map(m => `
+    <article class="mat-card" data-edit-mat-id="${m.id}">
+      <div class="mat-card-top">
+        <span class="code-tag">${escapeHtml(m.codigo || `#${m.id}`)}</span>
+        <span class="status-badge">${escapeHtml(m.status || "Em revisão")}</span>
+      </div>
+      <div class="mat-card-title">${escapeHtml(m.nome || m.descricao || "")}</div>
+      <div class="mat-card-meta">${escapeHtml(m.categoria || "Sem categoria")} • ${escapeHtml(m.unidade || "UN")}</div>
+    </article>
+  `).join("");
+}
+
+function abrirEdicaoMaterial(matId) {
+  const container = $("#form-edicao-mat-container");
+  const m = state.indices.materiaisPorId.get(Number(matId));
+  if (!container || !m) return;
+
+  container.innerHTML = `
+    <h3>Editar Material #${m.id}</h3>
+    <form id="form-editar-material" class="form-grid" data-mat-id="${m.id}">
+      <label class="span-2">Descrição / Nome * <input type="text" name="nome" value="${escapeHtml(m.nome || m.descricao || "")}" required /></label>
+      <label>Código CAJ <input type="text" name="codigo" value="${escapeHtml(m.codigo || "")}" /></label>
+      <label>Unidade <input type="text" name="unidade" value="${escapeHtml(m.unidade || "UN")}" /></label>
+      <label>Categoria <input type="text" name="categoria" value="${escapeHtml(m.categoria || "")}" /></label>
+      <label>Status
+        <select name="status">
+          ${STATUS_OPCOES.map(s => `<option value="${escapeHtml(s)}" ${m.status === s ? "selected" : ""}>${escapeHtml(s)}</option>`).join("")}
+        </select>
+      </label>
+      <label>DN <input type="text" name="dn" value="${escapeHtml(m.dn || "")}" /></label>
+      <label>PN <input type="text" name="pn" value="${escapeHtml(m.pn || "")}" /></label>
+      <label>Material de fabricação <input type="text" name="material_fabricacao" value="${escapeHtml(m.material_fabricacao || "")}" /></label>
+      <label>Aplicação <input type="text" name="aplicacao" value="${escapeHtml(m.aplicacao || "")}" /></label>
+      <label>Fabricante <input type="text" name="fabricante" value="${escapeHtml(m.fabricante || "")}" /></label>
+      <label>Modelo <input type="text" name="modelo" value="${escapeHtml(m.modelo || "")}" /></label>
+      <label class="span-2">Descrição técnica <textarea name="descricao_tecnica" rows="3">${escapeHtml(m.descricao_tecnica || "")}</textarea></label>
+      <button type="submit" class="btn-primary">💾 Salvar Alterações</button>
+      <button type="button" class="btn-danger" id="btn-excluir-mat-edicao" data-mat-id="${m.id}">🗑️ Excluir Material</button>
+    </form>
+  `;
+}
 
 function renderGestaoFornecedores() {
-  const tbody = $("#tbody-fornecedores");
   const listaEl = $("#lista-gestao-forn");
-  if (!tbody && !listaEl) return;
+  if (!listaEl) return;
 
-  const busca = normalizarTextoBusca($("#busca-gestao-forn")?.value || "");
-  const lista = busca
-    ? state.fornecedores.filter((f) =>
-        normalizarTextoBusca(
-          `${f.razao_social || ""} ${f.nome || ""} ${f.nome_fantasia || ""} ${f.cnpj || ""} ${
-            f.contato || ""
-          } ${f.email || ""}`
-        ).includes(busca)
-      )
-    : state.fornecedores;
+  const busca = String($("#busca-gestao-forn")?.value || "").trim().toLowerCase();
+  const filtrados = state.fornecedores.filter(f => {
+    if (!busca) return true;
+    const blob = `${f.razao_social || ""} ${f.nome || ""} ${f.nome_fantasia || ""} ${f.cnpj || ""} ${f.contato || ""} ${f.email || ""}`.toLowerCase();
+    return blob.includes(busca);
+  });
 
-  if (listaEl) {
-    if (!lista.length) {
-      listaEl.innerHTML = `<div class="empty-state">Nenhum fornecedor encontrado.</div>`;
-    } else {
-      listaEl.innerHTML = lista
-        .map(
-          (f) => `
-          <div class="mat-card" onclick="editarFornecedorForm(${f.id})">
-            <div class="mat-card-top">
-              <span>${escapeHtml(f.razao_social || f.nome || "—")}</span>
-              <span class="code-tag">${escapeHtml(f.cnpj || "Sem CNPJ")}</span>
-            </div>
-            <div class="mat-card-meta">${escapeHtml(
-              [f.contato, f.email, f.telefone].filter(Boolean).join(" • ") || "Sem contato"
-            )}</div>
-          </div>`
-        )
-        .join("");
-    }
+  if (!filtrados.length) {
+    listaEl.innerHTML = `<div class="empty-state span-2">Nenhum fornecedor cadastrado.</div>`;
+    return;
   }
+
+  listaEl.innerHTML = filtrados.map(f => `
+    <article class="mat-card" data-edit-forn-id="${f.id}">
+      <div class="mat-card-top">
+        <span class="code-tag">#${f.id}</span>
+        <span class="muted-text">${escapeHtml(f.cnpj || "Sem CNPJ")}</span>
+      </div>
+      <div class="mat-card-title">${escapeHtml(f.razao_social || f.nome || "")}</div>
+      <div class="mat-card-meta">${escapeHtml([f.contato, f.telefone, f.email].filter(Boolean).join(" • ") || "Sem contato cadastrado")}</div>
+    </article>
+  `).join("");
 }
 
-window.editarFornecedorForm = function (id) {
-  const f =
-    state.indices.fornecedoresPorId.get(Number(id)) ||
-    state.fornecedores.find((x) => Number(x.id) === Number(id));
-  if (!f) return;
-
+function abrirEdicaoFornecedor(fornId) {
   const container = $("#form-edicao-forn-container");
-  if (container) {
-    container.innerHTML = `
-      <h3>Editar Fornecedor #${escapeHtml(f.id)}</h3>
-      <form id="form-editar-fornecedor-inline" class="form-grid">
-        <label>Razão social * <input type="text" name="razao_social" value="${escapeHtml(
-          f.razao_social || f.nome || ""
-        )}" required /></label>
-        <label>CNPJ <input type="text" name="cnpj" value="${escapeHtml(f.cnpj || "")}" /></label>
-        <label>Contato <input type="text" name="contato" value="${escapeHtml(
-          f.contato || ""
-        )}" /></label>
-        <label>E-mail <input type="email" name="email" value="${escapeHtml(
-          f.email || ""
-        )}" /></label>
-        <label>Telefone <input type="text" name="telefone" value="${escapeHtml(
-          f.telefone || ""
-        )}" /></label>
-        <label class="span-2">Observações <textarea name="observacoes" rows="3">${escapeHtml(
-          f.observacoes || ""
-        )}</textarea></label>
-        <button type="submit" class="btn-primary span-2">💾 Salvar fornecedor</button>
-      </form>
-      <div class="danger-zone">
-        <button type="button" class="btn-danger" onclick="excluirFornecedor(${f.id})">🗑️ Excluir fornecedor</button>
-      </div>`;
+  const f = state.indices.fornecedoresPorId.get(Number(fornId));
+  if (!container || !f) return;
 
-    $("#form-editar-fornecedor-inline")?.addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const fd = new FormData(ev.currentTarget);
-      const razao = String(fd.get("razao_social") || "").trim();
-      if (!razao) {
-        showToast("Informe a razão social.", "warning");
-        return;
-      }
-      try {
-        await apiRequest(`/fornecedores/${f.id}`, {
-          method: "PUT",
-          body: JSON.stringify({
-            nome: razao,
-            razao_social: razao,
-            cnpj: String(fd.get("cnpj") || "").trim() || null,
-            contato: String(fd.get("contato") || "").trim() || null,
-            email: String(fd.get("email") || "").trim() || null,
-            telefone: String(fd.get("telefone") || "").trim() || null,
-            observacoes: String(fd.get("observacoes") || "").trim() || null
-          })
-        });
-        showToast("Fornecedor atualizado.", "success");
-        await carregarTudo({ forcarRede: true });
-      } catch (err) {
-        showToast(`Erro ao atualizar fornecedor: ${err.message}`, "error");
-      }
-    });
-  }
-};
-
-window.excluirFornecedor = async function (id) {
-  try {
-    await apiRequest(`/fornecedores/${id}`, { method: "DELETE" });
-    showToast("Fornecedor excluído.", "success");
-    await carregarTudo({ forcarRede: true });
-  } catch (err) {
-    showToast(`Erro ao excluir fornecedor: ${err.message}`, "error");
-  }
-};
+  container.innerHTML = `
+    <h3>Editar Fornecedor #${f.id}</h3>
+    <form id="form-editar-fornecedor" class="form-grid" data-forn-id="${f.id}">
+      <label class="span-2">Razão Social * <input type="text" name="razao_social" value="${escapeHtml(f.razao_social || f.nome || "")}" required /></label>
+      <label>Nome Fantasia <input type="text" name="nome_fantasia" value="${escapeHtml(f.nome_fantasia || "")}" /></label>
+      <label>CNPJ <input type="text" name="cnpj" value="${escapeHtml(f.cnpj || "")}" /></label>
+      <label>Contato <input type="text" name="contato" value="${escapeHtml(f.contato || "")}" /></label>
+      <label>Telefone <input type="text" name="telefone" value="${escapeHtml(f.telefone || "")}" /></label>
+      <label>E-mail <input type="email" name="email" value="${escapeHtml(f.email || "")}" /></label>
+      <label>Site <input type="text" name="site" value="${escapeHtml(f.site || "")}" /></label>
+      <label class="span-2">Observações <textarea name="observacoes" rows="3">${escapeHtml(f.observacoes || "")}</textarea></label>
+      <button type="submit" class="btn-primary">💾 Salvar Fornecedor</button>
+      <button type="button" class="btn-danger" id="btn-excluir-forn-edicao" data-forn-id="${f.id}">🗑️ Excluir Fornecedor</button>
+    </form>
+  `;
+}
 
 function renderVinculos() {
-  const tbody = $("#tbody-vinculos") || $("#tabela-vinculos-tbody");
+  const tbody = $("#tabela-vinculos-tbody");
   if (!tbody) return;
-
   if (!state.vinculos.length) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted-text">Nenhum vínculo cadastrado.</td></tr>`;
     return;
   }
-
-  tbody.innerHTML = state.vinculos
-    .map(
-      (v) => `
-      <tr>
-        <td>${escapeHtml(v.material_nome || `Material #${v.material_id}`)}</td>
-        <td>${escapeHtml(v.fornecedor_nome || `Fornecedor #${v.fornecedor_id}`)}</td>
-        <td>${escapeHtml(v.tipo_relacao || "Fornecedor")}</td>
-        <td>${escapeHtml(v.fabricante_ofertado || formatDateBR(v.data_interacao))}</td>
-        <td>
-          <button type="button" class="btn-danger" onclick="excluirVinculo(${v.id})">Remover</button>
-        </td>
-      </tr>`
-    )
-    .join("");
+  tbody.innerHTML = state.vinculos.map(v => `
+    <tr>
+      <td>${escapeHtml(v.material_nome || `#${v.material_id}`)}</td>
+      <td>${escapeHtml(v.fornecedor_nome || `#${v.fornecedor_id}`)}</td>
+      <td>${escapeHtml(v.tipo_relacao || "Fornecedor")}</td>
+      <td>${escapeHtml(v.fabricante_ofertado || "—")}</td>
+      <td>
+        ${escapeHtml(v.data_interacao || "—")}
+        <button type="button" class="btn-link-danger" data-del-vinc-id="${v.id}" title="Remover vínculo">✕</button>
+      </td>
+    </tr>
+  `).join("");
 }
 
-window.excluirVinculo = async function (id) {
-  try {
-    await apiRequest(`/vinculos/${id}`, { method: "DELETE" });
-    showToast("Vínculo removido.", "success");
-    await carregarTudo({ forcarRede: true });
-  } catch (err) {
-    showToast(`Erro ao remover vínculo: ${err.message}`, "error");
+// ============================================================================
+// 3. COTAÇÕES MANUAIS, IMPORTAÇÃO DE PDF/PLANILHA E HISTÓRICO
+// ============================================================================
+function renderRascunhoCotacaoManual() {
+  const tbody = $("#cot-draft-tbody");
+  const totalEl = $("#cot-draft-total");
+  if (!tbody) return;
+
+  if (!state.rascunhoCotacao.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum item adicionado ainda.</td></tr>`;
+    if (totalEl) totalEl.textContent = "Total da Cotação: R$ 0,00";
+    return;
   }
-};
+
+  let soma = 0;
+  tbody.innerHTML = state.rascunhoCotacao.map((it, idx) => {
+    const sub = Number(it.quantidade || 1) * Number(it.valor_unitario || 0);
+    soma += sub;
+    return `
+      <tr>
+        <td>${escapeHtml(it.descricao)}</td>
+        <td>${it.quantidade}</td>
+        <td>${escapeHtml(it.unidade)}</td>
+        <td>${fmtMoeda(it.valor_unitario)}</td>
+        <td><strong>${fmtMoeda(sub)}</strong></td>
+        <td>${escapeHtml(it.prazo_entrega || "—")}</td>
+        <td><button type="button" class="btn-link-danger" data-rm-draft-idx="${idx}">Remover</button></td>
+      </tr>
+    `;
+  }).join("");
+
+  if (totalEl) {
+    totalEl.textContent = `Total da Cotação: ${soma.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}`;
+  }
+}
+
+function abrirPainelPreviewCotacao(preview) {
+  state.pdfPreview = preview;
+  const panel = $("#pdf-preview-panel");
+  if (!panel) return;
+  panel.classList.remove("hidden");
+
+  const cab = preview.cabecalho || {};
+  const itens = preview.itens || [];
+
+  const sumEl = $("#pdf-preview-summary");
+  if (sumEl) {
+    sumEl.textContent = `${itens.length} item(ns) detectado(s) em "${preview.nome_arquivo || "arquivo"}" — revise os valores antes de confirmar.`;
+  }
+
+  const metaEl = $("#pdf-preview-meta");
+  if (metaEl) {
+    metaEl.innerHTML = `
+      <span><strong>Fornecedor:</strong> ${escapeHtml(cab.fornecedor || "Não identificado")}</span>
+      <span><strong>Processo/Nº:</strong> ${escapeHtml(cab.numero || "Automático")}</span>
+      <span><strong>Data:</strong> ${escapeHtml(cab.data_emissao || "Hoje")}</span>
+      <span><strong>Frete:</strong> ${escapeHtml(cab.frete || "A confirmar")}</span>
+      <span><strong>Total Estimado:</strong> ${fmtMoeda(preview.valor_total_estimado)}</span>
+    `;
+  }
+
+  const rowsEl = $("#pdf-preview-rows");
+  if (rowsEl) {
+    rowsEl.innerHTML = itens.map((it, idx) => `
+      <tr data-preview-idx="${idx}">
+        <td><input type="text" data-field="tag" value="${escapeHtml(it.tag || "")}" placeholder="Cód/Tag" /></td>
+        <td><textarea class="desc" data-field="descricao">${escapeHtml(it.descricao || "")}</textarea></td>
+        <td><input type="number" step="0.01" data-field="quantidade" value="${Number(it.quantidade || 1)}" /></td>
+        <td><input type="text" data-field="unidade" value="${escapeHtml(it.unidade || "UN")}" /></td>
+        <td><input type="number" step="0.0001" class="price" data-field="valor_unitario" value="${Number(it.valor_unitario || 0)}" /></td>
+        <td><input type="number" step="0.01" class="price" data-field="valor_total" value="${Number(it.valor_total || 0)}" /></td>
+        <td><input type="text" data-field="prazo_entrega" value="${escapeHtml(it.prazo_entrega || "")}" /></td>
+        <td><input type="text" data-field="fabricante" value="${escapeHtml(it.fabricante || "")}" /></td>
+        <td><span class="pdf-confidence ${it.alerta ? "baixo" : "alto"}">${it.alerta ? "Revisar" : "OK"}</span></td>
+        <td><input type="checkbox" data-field="incluir" checked /></td>
+      </tr>
+    `).join("");
+  }
+
+  const warnEl = $("#pdf-preview-warnings");
+  if (warnEl) {
+    warnEl.textContent = (preview.avisos || []).join(" • ");
+  }
+}
+
+function lerPlanilhaCotacaoLocal(file, abaNome, cabecalhoPadrao) {
+  return new Promise((resolve, reject) => {
+    if (typeof XLSX === "undefined") {
+      reject(new Error("Biblioteca XLSX não carregada no navegador."));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const wb = XLSX.read(ev.target.result, { type: "array" });
+        const sheetName = (abaNome && wb.SheetNames.includes(abaNome)) ? abaNome : wb.SheetNames[0];
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: "" });
+        const itens = rows.map((r) => {
+          const keys = Object.keys(r);
+          const getVal = (regex) => {
+            const k = keys.find(key => regex.test(key.toLowerCase()));
+            return k ? r[k] : "";
+          };
+          const desc = String(getVal(/descri|material|produto|item|nome/) || "").trim();
+          const qtd = Number(String(getVal(/qtd|qtde|quant/) || "1").replace(",", ".")) || 1;
+          const un = String(getVal(/^un|und|unid/) || "UN").trim() || "UN";
+          const vUnit = Number(String(getVal(/unit|preco|preço|vlr/) || "0").replace(/[^\d,.-]/g, "").replace(",", ".")) || 0;
+          const vTotRaw = Number(String(getVal(/total/) || "0").replace(/[^\d,.-]/g, "").replace(",", ".")) || 0;
+          const vTot = vTotRaw > 0 ? vTotRaw : round2(qtd * vUnit);
+          return {
+            descricao: desc,
+            quantidade: qtd,
+            unidade: un,
+            valor_unitario: vUnit,
+            valor_total: vTot,
+            prazo_entrega: String(getVal(/prazo|entr/) || "").trim(),
+            fabricante: String(getVal(/fab|marca/) || "").trim(),
+            tag: String(getVal(/cod|código|tag/) || "").trim(),
+            alerta: !desc || (vUnit <= 0 && vTot <= 0)
+          };
+        }).filter(it => it.descricao);
+
+        const totalEst = itens.reduce((acc, it) => acc + (Number(it.valor_total) || 0), 0);
+        resolve({
+          nome_arquivo: file.name,
+          hash_arquivo: `${file.name}_${file.size}_${file.lastModified}`,
+          cabecalho: cabecalhoPadrao,
+          itens,
+          valor_total_estimado: totalEst,
+          avisos: itens.length ? [] : ["Nenhuma linha válida identificada na planilha."]
+        });
+      } catch (err) {
+        reject(err);
+      }
+    };
+    reader.onerror = () => reject(new Error("Não foi possível ler o arquivo selecionado."));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
 
 function renderHistoricoCotacoes() {
-  const tbody = $("#tbody-cotacoes");
-  const listaCards = $("#lista-cotacoes");
-  if (!tbody && !listaCards) return;
+  const listaEl = $("#lista-cotacoes");
+  if (!listaEl) return;
 
-  const busca = normalizarTextoBusca($("#busca-cotacoes")?.value || "");
-  const lista = busca
-    ? state.cotacoes.filter((c) =>
-        normalizarTextoBusca(
-          `${c.numero || ""} ${c.processo || ""} ${c.fornecedor_nome || ""} ${
-            c.data_emissao || ""
-          } ${c.frete || ""} ${c.observacoes || ""}`
-        ).includes(busca)
-      )
-    : state.cotacoes;
+  const busca = String($("#busca-cotacoes")?.value || "").trim().toLowerCase();
+  const filtradas = state.cotacoes.filter(c => {
+    if (!busca) return true;
+    const blob = `${c.numero || ""} ${c.processo || ""} ${c.fornecedor_nome || ""} ${c.data_emissao || ""} ${c.frete || ""} ${c.observacoes || ""}`.toLowerCase();
+    return blob.includes(busca);
+  });
 
-  if (listaCards) {
-    if (!lista.length) {
-      listaCards.innerHTML = `<div class="empty-state">Nenhuma cotação encontrada.</div>`;
-    } else {
-      listaCards.innerHTML = lista
-        .map(
-          (c) => `
-          <div class="mat-card" onclick="verDetalhesCotacao(${c.id})">
-            <div class="mat-card-top">
-              <span><span class="code-tag">${escapeHtml(c.numero || `#${c.id}`)}</span> — ${escapeHtml(
-            c.fornecedor_nome || "—"
-          )}</span>
-              <span class="price-tag">${formatBRL(c.valor_total)}</span>
-            </div>
-            <div class="mat-card-meta">
-              Data: ${escapeHtml(formatDateBR(c.data_emissao))} • Frete: ${escapeHtml(
-            c.frete || "—"
-          )} • Itens: ${escapeHtml(c.qtd_itens ?? "—")}
-            </div>
-          </div>`
-        )
-        .join("");
-    }
+  if (!filtradas.length) {
+    listaEl.innerHTML = `<div class="empty-state span-2">Nenhuma cotação registrada.</div>`;
+    return;
   }
-}
 
-window.verDetalhesCotacao = async function (cotacaoId) {
-  try {
-    const det = await apiRequest(`/cotacoes/${cotacaoId}`);
-    const box = $("#detalhe-cotacao-box") || $("#detalhe-cotacao-container");
-    if (!box) return;
-    box.classList.remove("hidden");
-
-    const itens = det.itens || [];
-    box.innerHTML = `
-      <div class="detail-header">
-        <div>
-          <h4>Cotação ${escapeHtml(det.cotacao?.numero || `#${cotacaoId}`)} — ${escapeHtml(
-      det.cotacao?.fornecedor_nome || ""
-    )}</h4>
-          <p class="muted-text">Data: ${escapeHtml(
-            formatDateBR(det.cotacao?.data_emissao)
-          )} • Total: ${formatBRL(det.cotacao?.valor_total)}</p>
+  listaEl.innerHTML = filtradas.map(c => {
+    const isSel = Number(state.cotacaoSelecionada) === Number(c.id);
+    return `
+      <article class="mat-card ${isSel ? "selected" : ""}" data-cot-id="${c.id}">
+        <div class="mat-card-top">
+          <span class="code-tag">${escapeHtml(c.numero || c.processo || `#${c.id}`)}</span>
+          <span class="status-badge">${escapeHtml(c.status || "Importada")}</span>
         </div>
-        <button type="button" class="btn-danger" onclick="excluirCotacao(${cotacaoId})">🗑️ Excluir</button>
-      </div>
-      <div class="table-container" style="margin-top:0.75rem;">
-        <table>
-          <thead>
-            <tr>
-              <th>Descrição</th>
-              <th>Qtd</th>
-              <th>Unitário</th>
-              <th>Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${itens
-              .map(
-                (i) => `
-              <tr>
-                <td>${escapeHtml(i.descricao)}</td>
-                <td>${formatNum(i.quantidade)} ${escapeHtml(i.unidade || "UN")}</td>
-                <td>${formatBRL(i.valor_unitario ?? i.preco_unitario)}</td>
-                <td>${formatBRL(i.valor_total)}</td>
-              </tr>`
-              )
-              .join("")}
-          </tbody>
-        </table>
-      </div>`;
-  } catch (err) {
-    showToast(`Erro ao abrir cotação: ${err.message}`, "error");
-  }
-};
+        <div class="mat-card-title">${escapeHtml(c.fornecedor_nome || "Fornecedor não informado")}</div>
+        <div class="mat-card-meta">Data: ${escapeHtml(c.data_emissao || "—")} • Frete: ${escapeHtml(c.frete || "A confirmar")}</div>
+        <div class="mat-card-footer">
+          <span class="muted-text">${c.qtd_itens || 0} item(ns)</span>
+          <span class="price-tag">${fmtMoeda(c.valor_total)}</span>
+        </div>
+      </article>
+    `;
+  }).join("");
+}
 
-window.excluirCotacao = async function (cotacaoId) {
+async function abrirDetalheCotacao(cotacaoId) {
+  state.cotacaoSelecionada = cotacaoId;
+  renderHistoricoCotacoes();
+  const box = $("#detalhe-cotacao-container");
+  if (!box) return;
+  box.innerHTML = `<p class="muted-text">Carregando itens da cotação...</p>`;
+
   try {
-    await apiRequest(`/cotacoes/${cotacaoId}`, { method: "DELETE" });
-    showToast("Cotação excluída.", "success");
-    await carregarTudo({ forcarRede: true });
+    const res = await apiJson(`/cotacoes/${cotacaoId}`);
+    const cot = res.cotacao || {};
+    const itens = res.itens || [];
+    box.innerHTML = `
+      <div class="detalhe-header">
+        <div>
+          <span class="code-tag">${escapeHtml(cot.numero || `#${cotacaoId}`)}</span>
+          <h3>${escapeHtml(cot.fornecedor_nome || "Fornecedor")}</h3>
+          <p class="muted-text">Data: ${escapeHtml(cot.data_emissao || "—")} • Frete: ${escapeHtml(cot.frete || "—")}</p>
+        </div>
+        <button type="button" class="btn-danger" id="btn-excluir-cotacao" data-cot-id="${cotacaoId}">🗑️ Excluir</button>
+      </div>
+      <div class="detalhe-preco">
+        <div><span>Total da Cotação</span><strong class="price-tag">${fmtMoeda(cot.valor_total)}</strong></div>
+        <div><span>Itens</span><strong>${itens.length}</strong></div>
+      </div>
+      <div class="detalhe-cots">
+        <h4>Itens Lançados</h4>
+        <ul>
+          ${itens.map(it => `
+            <li class="card" style="padding:0.55rem 0.7rem;">
+              <strong>${escapeHtml(it.descricao)}</strong>
+              <div class="muted-text" style="font-size:0.78rem;">
+                Qtd: ${it.quantidade} ${escapeHtml(it.unidade || "UN")} × ${fmtMoeda(it.valor_unitario)} = <strong>${fmtMoeda(it.valor_total)}</strong>
+              </div>
+            </li>
+          `).join("")}
+        </ul>
+      </div>
+    `;
   } catch (err) {
-    showToast(`Erro ao excluir cotação: ${err.message}`, "error");
-  }
-};
-
-function renderComparativoGeral() {
-  const tbody = $("#tbody-comparativo");
-  if (!tbody) return;
-
-  const busca = normalizarTextoBusca($("#busca-comparativo")?.value || "");
-  const lista = busca
-    ? state.comparativoItens.filter((it) =>
-        normalizarTextoBusca(
-          `${it.descricao || ""} ${it.fornecedor_nome || ""} ${it.cotacao_numero || ""} ${
-            it.fabricante || ""
-          }`
-        ).includes(busca)
-      )
-    : state.comparativoItens;
-
-  if (!lista.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="muted-text">Nenhum item cotado disponível para comparação.</td></tr>`;
-    return;
-  }
-
-  tbody.innerHTML = lista
-    .slice(0, 300)
-    .map((it) => {
-      const vUnit = Number(it.valor_unitario ?? it.preco_unitario ?? 0);
-      return `
-        <tr>
-          <td>${escapeHtml(it.descricao || "—")}</td>
-          <td>${escapeHtml(it.fornecedor_nome || "—")}</td>
-          <td>${escapeHtml(it.cotacao_numero || "—")}</td>
-          <td>${formatNum(it.quantidade)} ${escapeHtml(it.unidade || "UN")}</td>
-          <td class="price-tag">${formatBRL(vUnit)}</td>
-          <td>${formatBRL(it.valor_total)}</td>
-        </tr>`;
-    })
-    .join("");
-}
-
-function renderPreviewCotacao(preview) {
-  state.pdfPreview = preview;
-  const wrap = $("#preview-cotacao-wrap") || $("#pdf-preview-panel");
-  if (!wrap) return;
-  wrap.classList.remove("hidden");
-
-  if ($("#prev-fornecedor")) $("#prev-fornecedor").value = preview.cabecalho?.fornecedor || "";
-  if ($("#prev-numero")) $("#prev-numero").value = preview.cabecalho?.numero || "";
-  if ($("#prev-data")) $("#prev-data").value = preview.cabecalho?.data_emissao || "";
-  if ($("#prev-frete")) $("#prev-frete").value = preview.cabecalho?.frete || "";
-
-  if ($("#pdf-preview-summary")) {
-    $("#pdf-preview-summary").textContent = `${preview.itens?.length || 0} item(ns) • Arquivo: ${
-      preview.nome_arquivo || "—"
-    }`;
-  }
-
-  if ($("#pdf-preview-meta")) {
-    const cab = preview.cabecalho || {};
-    $("#pdf-preview-meta").innerHTML = [
-      `<span>Fornecedor: <strong>${escapeHtml(cab.fornecedor || "Não identificado")}</strong></span>`,
-      `<span>Processo/Nº: <strong>${escapeHtml(cab.numero || "—")}</strong></span>`,
-      `<span>Data: <strong>${escapeHtml(cab.data_emissao || "—")}</strong></span>`,
-      `<span>Frete: <strong>${escapeHtml(cab.frete || "—")}</strong></span>`,
-      `<span>Total estimado: <strong>${formatBRL(preview.valor_total_estimado)}</strong></span>`
-    ].join("");
-  }
-
-  const tbody = $("#tbody-preview-itens") || $("#pdf-preview-rows");
-  if (!tbody) return;
-
-  const itens = preview.itens || [];
-  if (!itens.length) {
-    tbody.innerHTML = `<tr><td colspan="10" class="muted-text">Nenhum item identificado automaticamente no arquivo.</td></tr>`;
-    return;
-  }
-
-  tbody.innerHTML = itens
-    .map((it, idx) => {
-      const vUnit = Number(it.valor_unitario ?? it.preco_unitario ?? 0);
-      const vTot = Number(it.valor_total ?? 0);
-      return `
-        <tr data-prev-idx="${idx}">
-          <td><input type="text" class="prev-item-tag" data-field="tag" value="${escapeHtml(
-            it.tag || ""
-          )}" /></td>
-          <td><textarea class="desc prev-item-desc">${escapeHtml(it.descricao || "")}</textarea></td>
-          <td><input type="number" step="any" class="prev-item-qtd" value="${escapeHtml(
-            it.quantidade ?? 1
-          )}" /></td>
-          <td><input type="text" class="prev-item-un" value="${escapeHtml(
-            it.unidade || "UN"
-          )}" /></td>
-          <td><input type="number" step="0.01" class="price prev-item-unit" value="${escapeHtml(
-            vUnit
-          )}" /></td>
-          <td><input type="number" step="0.01" class="price prev-item-tot" value="${escapeHtml(
-            vTot
-          )}" /></td>
-          <td><input type="text" value="${escapeHtml(it.prazo_entrega || "")}" /></td>
-          <td><input type="text" value="${escapeHtml(it.fabricante || "")}" /></td>
-          <td><span class="pdf-confidence ${it.alerta ? "baixo" : "alto"}">${
-        it.alerta ? "Revisar" : "OK"
-      }</span></td>
-          <td><input type="checkbox" class="prev-item-check" checked /></td>
-        </tr>`;
-    })
-    .join("");
-}
-
-function coletarItensPreviewEditados() {
-  const rows = $$(
-    "#tbody-preview-itens tr[data-prev-idx], #pdf-preview-rows tr[data-prev-idx]"
-  );
-  const baseItens = state.pdfPreview?.itens || [];
-  const selecionados = [];
-
-  for (const tr of rows) {
-    const checked = tr.querySelector(".prev-item-check")?.checked;
-    if (!checked) continue;
-
-    const idx = Number(tr.getAttribute("data-prev-idx"));
-    const orig = baseItens[idx] || {};
-    const descricao = (tr.querySelector(".prev-item-desc")?.value || "").trim();
-    if (!descricao) continue;
-
-    const tag = (tr.querySelector(".prev-item-tag")?.value || "").trim() || null;
-    const quantidade = Number(tr.querySelector(".prev-item-qtd")?.value || 1) || 1;
-    const unidade = (tr.querySelector(".prev-item-un")?.value || "UN").trim() || "UN";
-    let valor_unitario = Number(tr.querySelector(".prev-item-unit")?.value || 0);
-    let valor_total = Number(tr.querySelector(".prev-item-tot")?.value || 0);
-    const criar_novo_material = Boolean(
-      $("#criar-mat-faltantes")?.checked ??
-        tr.querySelector(".prev-item-novo")?.checked ??
-        orig.criar_novo_material ??
-        !orig.material_id
-    );
-
-    if (valor_total <= 0 && valor_unitario > 0) {
-      valor_total = Number((quantidade * valor_unitario).toFixed(2));
-    } else if (valor_unitario <= 0 && valor_total > 0 && quantidade > 0) {
-      valor_unitario = Number((valor_total / quantidade).toFixed(4));
-    }
-
-    selecionados.push({
-      ...orig,
-      tag,
-      descricao,
-      quantidade,
-      unidade,
-      valor_unitario,
-      preco_unitario: valor_unitario,
-      valor_total,
-      criar_novo_material,
-      aprovado_revisado: true
-    });
-  }
-
-  return selecionados;
-}
-
-function parseCsvLinha(linha, sep) {
-  const cols = [];
-  let atual = "";
-  let aspas = false;
-  for (let i = 0; i < linha.length; i += 1) {
-    const ch = linha[i];
-    if (ch === '"') {
-      if (aspas && linha[i + 1] === '"') {
-        atual += '"';
-        i += 1;
-      } else {
-        aspas = !aspas;
-      }
-    } else if (ch === sep && !aspas) {
-      cols.push(atual.trim());
-      atual = "";
-    } else {
-      atual += ch;
-    }
-  }
-  cols.push(atual.trim());
-  return cols;
-}
-
-function parseNumeroPlanilha(val) {
-  if (typeof val === "number") return Number.isFinite(val) ? val : 0;
-  if (!val) return 0;
-  let s = String(val)
-    .replace(/R\$/gi, "")
-    .replace(/\s+/g, "")
-    .trim();
-  if (!s) return 0;
-  if (s.includes(",") && s.includes(".")) {
-    if (s.lastIndexOf(",") > s.lastIndexOf(".")) {
-      s = s.replace(/\./g, "").replace(",", ".");
-    } else {
-      s = s.replace(/,/g, "");
-    }
-  } else if (s.includes(",")) {
-    s = s.replace(",", ".");
-  }
-  const n = Number(s.replace(/[^0-9.-]/g, ""));
-  return Number.isFinite(n) ? n : 0;
-}
-
-async function lerArquivoPlanilhaParaPreview(file) {
-  const nome = (file.name || "").toLowerCase();
-  const itens = [];
-
-  if (nome.endsWith(".csv") || !window.XLSX) {
-    const texto = await file.text();
-    const linhas = texto
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (!linhas.length) return { cabecalho: {}, itens: [] };
-
-    const sep = linhas[0].includes(";") ? ";" : linhas[0].includes("\t") ? "\t" : ",";
-    const startIdx = /descri|item|produto|material|qtd|valor|preco/i.test(linhas[0]) ? 1 : 0;
-
-    for (let i = startIdx; i < linhas.length; i += 1) {
-      const cols = parseCsvLinha(linhas[i], sep);
-      if (!cols.length || !cols[0]) continue;
-      const descricao = cols[0];
-      const quantidade = parseNumeroPlanilha(cols[1]) || 1;
-      const unidade = (cols[2] || "UN").trim() || "UN";
-      let valor_unitario = parseNumeroPlanilha(cols[3]);
-      let valor_total = parseNumeroPlanilha(cols[4]);
-      if (valor_total <= 0 && valor_unitario > 0) valor_total = quantidade * valor_unitario;
-      if (valor_unitario <= 0 && valor_total > 0) valor_unitario = valor_total / quantidade;
-      if (descricao && (valor_unitario > 0 || valor_total > 0 || cols.length >= 2)) {
-        itens.push({
-          descricao,
-          quantidade,
-          unidade,
-          valor_unitario,
-          valor_total,
-          criar_novo_material: false
-        });
-      }
-    }
-    return {
-      cabecalho: { fornecedor: "", numero: file.name, data_emissao: "" },
-      itens
-    };
-  }
-
-  const buffer = await file.arrayBuffer();
-  const wb = window.XLSX.read(buffer, { type: "array" });
-  const ws = wb.Sheets[wb.SheetNames[0]];
-  const rows = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
-
-  let headerIdx = 0;
-  let cDesc = -1;
-  let cQtd = -1;
-  let cUn = -1;
-  let cUnit = -1;
-  let cTot = -1;
-
-  for (let r = 0; r < Math.min(rows.length, 25); r += 1) {
-    const low = (rows[r] || []).map((c) => normalizarTextoBusca(c));
-    low.forEach((txt, idx) => {
-      if (cDesc === -1 && /descri|produto|material|item|especific/.test(txt)) cDesc = idx;
-      else if (cQtd === -1 && /qtd|qtde|quant/.test(txt)) cQtd = idx;
-      else if (cUn === -1 && /^(un|und|unid|unidade)$/.test(txt)) cUn = idx;
-      else if (cUnit === -1 && /unit|vlr unit|vl unit|preco unit/.test(txt)) cUnit = idx;
-      else if (cTot === -1 && /total|subtotal|vlr total/.test(txt)) cTot = idx;
-    });
-    if (cDesc !== -1) {
-      headerIdx = r;
-      break;
-    }
-  }
-
-  for (let r = headerIdx + 1; r < rows.length; r += 1) {
-    const row = rows[r] || [];
-    if (!row.some((cell) => String(cell || "").trim() !== "")) continue;
-
-    let descricao = "";
-    if (cDesc >= 0) {
-      descricao = String(row[cDesc] || "").trim();
-    } else {
-      const textos = row
-        .map((c) => String(c || "").trim())
-        .filter((s) => s && Number.isNaN(Number(s.replace(",", "."))));
-      descricao = textos.sort((a, b) => b.length - a.length)[0] || "";
-    }
-
-    if (!descricao || /^total\b/i.test(descricao)) continue;
-
-    const quantidade = cQtd >= 0 ? parseNumeroPlanilha(row[cQtd]) || 1 : 1;
-    const unidade = cUn >= 0 && String(row[cUn] || "").trim() ? String(row[cUn]).trim() : "UN";
-    let valor_unitario = cUnit >= 0 ? parseNumeroPlanilha(row[cUnit]) : 0;
-    let valor_total = cTot >= 0 ? parseNumeroPlanilha(row[cTot]) : 0;
-
-    if (valor_unitario <= 0 && valor_total <= 0) {
-      const nums = row
-        .map((c) => parseNumeroPlanilha(c))
-        .filter((n) => n > 0 && n !== quantidade);
-      if (nums.length >= 2) {
-        valor_unitario = Math.min(nums[0], nums[1]);
-        valor_total = Math.max(nums[0], nums[1]);
-      } else if (nums.length === 1) {
-        valor_total = nums[0];
-        valor_unitario = quantidade > 0 ? valor_total / quantidade : valor_total;
-      }
-    } else if (valor_total <= 0 && valor_unitario > 0) {
-      valor_total = Number((quantidade * valor_unitario).toFixed(2));
-    } else if (valor_unitario <= 0 && valor_total > 0 && quantidade > 0) {
-      valor_unitario = Number((valor_total / quantidade).toFixed(4));
-    }
-
-    itens.push({
-      descricao,
-      quantidade,
-      unidade,
-      valor_unitario,
-      valor_total,
-      criar_novo_material: false
-    });
-  }
-
-  return {
-    cabecalho: { fornecedor: "", numero: file.name, data_emissao: "" },
-    itens
-  };
-}
-
-function ativarViewPrincipal(viewName) {
-  if (!viewName) return;
-  const limpo = String(viewName)
-    .replace(/^#/, "")
-    .replace(/^view-/, "")
-    .replace(/^secao-/, "")
-    .toLowerCase();
-  state.viewAtual = limpo;
-
-  const navBtns = $$("[data-view], [data-target], [data-section], .nav-btn");
-  for (const btn of navBtns) {
-    const alvoRaw =
-      btn.getAttribute("data-view") ||
-      btn.getAttribute("data-target") ||
-      btn.getAttribute("data-section") ||
-      normalizarTextoBusca(btn.textContent || "");
-    const alvoLimpo = alvoRaw
-      .replace(/^#/, "")
-      .replace(/^view-/, "")
-      .replace(/^secao-/, "")
-      .trim();
-
-    const match =
-      alvoLimpo === limpo ||
-      (limpo === "catalogo" && /catalogo|pesquisa/.test(alvoLimpo)) ||
-      (limpo === "cadastros" && /materiais|fornecedores|cadastros/.test(alvoLimpo)) ||
-      (limpo === "cotacoes" && /cotacoes|precos|comparativo/.test(alvoLimpo)) ||
-      (limpo === "anexos" && /anexos|backup|importar|arquivos|ferramentas/.test(alvoLimpo));
-
-    btn.classList.toggle("active", match);
-  }
-
-  const secoes = $$("[id^='view-'], [id^='secao-'], .view");
-  let encontrouSecao = false;
-  let secaoAtiva = null;
-
-  for (const sec of secoes) {
-    const secId = normalizarTextoBusca(
-      `${sec.id || ""} ${sec.getAttribute("data-view") || ""} ${sec.getAttribute("data-section") || ""}`
-    )
-      .replace(/^view-/, "")
-      .replace(/^secao-/, "");
-
-    const match =
-      secId === limpo ||
-      (limpo === "catalogo" && (secId === "catalogo" || /catalogo|pesquisa/.test(secId))) ||
-      (limpo === "cadastros" && (secId === "cadastros" || /cadastros|materiais|fornecedores/.test(secId))) ||
-      (limpo === "cotacoes" && (secId === "cotacoes" || /cotacoes|precos|comparativo/.test(secId))) ||
-      (limpo === "anexos" && (/anexos|backup|importar|arquivos|ferramentas|placeholder/.test(secId)));
-
-    if (match && !encontrouSecao) {
-      encontrouSecao = true;
-      secaoAtiva = sec;
-    }
-  }
-
-  for (const sec of secoes) {
-    const mostrar = sec === secaoAtiva;
-    sec.classList.toggle("active", mostrar);
-    sec.classList.toggle("hidden", !mostrar);
-  }
-
-  if (secaoAtiva && secaoAtiva.id === "view-placeholder") {
-    const tituloEl = $("#placeholder-titulo", secaoAtiva);
-    if (tituloEl) {
-      tituloEl.textContent = limpo === "anexos" ? "Anexos & Backup" : `Módulo ${limpo}`;
-    }
-  }
-
-  if (!encontrouSecao) {
-    const fallbackSec = $("#view-catalogo");
-    if (fallbackSec) {
-      fallbackSec.classList.add("active");
-      fallbackSec.classList.remove("hidden");
-    }
-  }
-
-  renderizarViewsNecessarias(limpo);
-}
-
-function ativarSubAba(btn) {
-  const grupo = btn.closest(".tabs") || btn.parentElement || document;
-  const alvoSel = btn.getAttribute("data-tab") || btn.getAttribute("data-subtab") || "";
-  const alvoLimpo = alvoSel.replace(/^#/, "");
-
-  const irmaos = $$("[data-tab], [data-subtab], .tab-btn", grupo);
-  for (const b of irmaos) {
-    b.classList.toggle("active", b === btn);
-  }
-
-  const paineis = $$("[id^='tab-'], [id^='subtab-'], .tab-panel, .subtab-panel");
-  for (const p of paineis) {
-    if (p.id === alvoLimpo || p.id === `tab-${alvoLimpo}` || p.id === `subtab-${alvoLimpo}`) {
-      p.classList.remove("hidden");
-      p.classList.add("active");
-    } else if (alvoLimpo && p.id.startsWith("subtab-")) {
-      p.classList.add("hidden");
-      p.classList.remove("active");
-    }
+    box.innerHTML = `<p class="muted-text">${escapeHtml(extrairMensagemErro(err))}</p>`;
   }
 }
 
+// ============================================================================
+// EVENTOS DA INTERFACE
+// ============================================================================
 function bindEventos() {
-  document.addEventListener("click", (e) => {
-    const navEl = e.target.closest("[data-view], [data-target], [data-section], .nav-btn");
-    if (navEl) {
-      let destino =
-        navEl.getAttribute("data-view") ||
-        navEl.getAttribute("data-target") ||
-        navEl.getAttribute("data-section") ||
-        "";
-
-      if (!destino) {
-        const txt = normalizarTextoBusca(navEl.textContent || "");
-        if (/catalogo|pesquisa/.test(txt)) destino = "catalogo";
-        else if (/materiais|fornecedores|cadastros/.test(txt)) destino = "cadastros";
-        else if (/cotacoes|precos|comparativo/.test(txt)) destino = "cotacoes";
-        else if (/anexos|backup|importar/.test(txt)) destino = "anexos";
-      }
-
-      if (destino) {
-        e.preventDefault();
-        ativarViewPrincipal(destino);
-        return;
-      }
-    }
-
-    const tabEl = e.target.closest("[data-tab], [data-subtab], [data-matmode], [data-fornmode], [data-cotmode]");
-    if (tabEl) {
-      e.preventDefault();
-      ativarSubAba(tabEl);
-
-      const matMode = tabEl.getAttribute("data-matmode");
-      if (matMode) {
-        ["edit", "new", "import"].forEach((m) => {
-          $(`#mat-mode-${m}`)?.classList.toggle("hidden", m !== matMode);
-        });
-      }
-
-      const fornMode = tabEl.getAttribute("data-fornmode");
-      if (fornMode) {
-        ["dir", "new"].forEach((m) => {
-          $(`#forn-mode-${m}`)?.classList.toggle("hidden", m !== fornMode);
-        });
-      }
-
-      const cotMode = tabEl.getAttribute("data-cotmode");
-      if (cotMode) {
-        ["manual", "import", "historico"].forEach((m) => {
-          $(`#cot-mode-${m}`)?.classList.toggle("hidden", m !== cotMode);
-        });
-      }
-    }
+  // Navegação principal
+  $$(".nav-btn").forEach(btn => {
+    btn.addEventListener("click", () => trocarView(btn.dataset.view));
   });
 
-  // Limpeza da base de materiais com confirmação na interface (sem window.confirm)
-  $("#btn-limpar-base-materiais")?.addEventListener("click", () => {
-    $("#confirmar-limpar-base-box")?.classList.remove("hidden");
-  });
-
-  $("#btn-cancelar-limpar-base")?.addEventListener("click", () => {
-    $("#confirmar-limpar-base-box")?.classList.add("hidden");
-  });
-
-  $("#btn-confirmar-limpar-base")?.addEventListener("click", async () => {
-    try {
-      await apiRequest("/materiais", { method: "DELETE" });
-      $("#confirmar-limpar-base-box")?.classList.add("hidden");
-      state.materialSelecionado = null;
-      if ($("#painel-detalhe")) {
-        $("#painel-detalhe").innerHTML = `<div class="empty-state">Selecione um material na lista ao lado para ver os detalhes.</div>`;
-      }
-      showToast("Base de itens limpa com sucesso.", "success");
-      await carregarTudo({ forcarRede: true });
-    } catch (err) {
-      showToast(`Erro ao limpar base de itens: ${err.message}`, "error");
-    }
-  });
-
-  const filtrosCatalogo = [
-    "#filtro-busca",
-    "#busca-catalogo",
-    "#filtro-categoria",
-    "#filtro-cat",
-    "#filtro-material",
-    "#filtro-aplicacao",
-    "#filtro-status",
-    "#filtro-so-cotados",
-    "#filtro-ordem",
-    "#ordem-catalogo",
-    "#filtro-tamanho"
-  ];
-  let buscaDebounceTimer = null;
-  for (const sel of filtrosCatalogo) {
-    const el = $(sel);
-    if (el) {
-      const evt = el.type === "text" || el.type === "search" ? "input" : "change";
-      el.addEventListener(evt, () => {
-        if (evt === "input") {
-          clearTimeout(buscaDebounceTimer);
-          buscaDebounceTimer = setTimeout(() => {
-            state.paginaAtual = 1;
-            renderCatalogo();
-          }, 120);
-          return;
-        }
-        state.paginaAtual = 1;
-        renderCatalogo();
-      });
-    }
-  }
-
+  // Alternância Cartões / Tabela
   $("#btn-modo-cards")?.addEventListener("click", () => {
     state.modoVisualizacao = "cards";
     $("#btn-modo-cards")?.classList.add("active");
@@ -1790,406 +1058,552 @@ function bindEventos() {
     renderCatalogo();
   });
 
-  const irPagAnterior = () => {
+  // Filtros e paginação do catálogo
+  ["#filtro-busca", "#filtro-categoria", "#filtro-material", "#filtro-status", "#filtro-ordem", "#filtro-tamanho"].forEach(sel => {
+    const el = $(sel);
+    if (!el) return;
+    el.addEventListener(el.tagName === "INPUT" ? "input" : "change", () => {
+      state.paginaAtual = 1;
+      renderCatalogo();
+    });
+  });
+
+  $("#btn-pag-ant")?.addEventListener("click", () => {
     if (state.paginaAtual > 1) {
-      state.paginaAtual -= 1;
+      state.paginaAtual--;
       renderCatalogo();
     }
-  };
-  const irPagProxima = () => {
-    state.paginaAtual += 1;
+  });
+
+  $("#btn-pag-prox")?.addEventListener("click", () => {
+    state.paginaAtual++;
     renderCatalogo();
-  };
-  $("#btn-pag-ant")?.addEventListener("click", irPagAnterior);
-  $("#btn-pag-prev")?.addEventListener("click", irPagAnterior);
-  $("#btn-pag-prox")?.addEventListener("click", irPagProxima);
-  $("#btn-pag-next")?.addEventListener("click", irPagProxima);
+  });
 
-  $("#busca-gestao-materiais")?.addEventListener("input", renderGestaoMateriais);
-  $("#busca-gestao-mat")?.addEventListener("input", renderGestaoMateriais);
-  $("#filtro-status-gestao-mat")?.addEventListener("change", renderGestaoMateriais);
-  $("#busca-gestao-forn")?.addEventListener("input", renderGestaoFornecedores);
-  $("#busca-cotacoes")?.addEventListener("input", renderHistoricoCotacoes);
-  $("#btn-atualizar-cotacoes")?.addEventListener("click", () => carregarTudo({ forcarRede: true }));
-  $("#busca-comparativo")?.addEventListener("input", renderComparativoGeral);
+  // Seleção de material no catálogo (cards e tabela)
+  $("#lista-cards")?.addEventListener("click", (e) => {
+    const card = e.target.closest("[data-mat-id]");
+    if (!card) return;
+    state.materialSelecionado = Number(card.dataset.matId);
+    renderCatalogo();
+  });
 
-  $("#form-novo-material")?.addEventListener("submit", async (e) => {
+  $("#tabela-tbody")?.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-mat-id]");
+    if (!row) return;
+    state.materialSelecionado = Number(row.dataset.matId);
+    renderCatalogo();
+  });
+
+  // Sub-abas de Cadastros
+  $$("[data-subtab]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      $$("[data-subtab]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      $$(".subtab-panel").forEach(p => p.classList.remove("active", "hidden"));
+      $$(".subtab-panel").forEach(p => {
+        if (p.id === btn.dataset.subtab) p.classList.add("active");
+        else p.classList.add("hidden");
+      });
+    });
+  });
+
+  $$("[data-matmode]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      $$("[data-matmode]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["edit", "new", "import"].forEach(m => {
+        $(`#mat-mode-${m}`)?.classList.toggle("hidden", m !== btn.dataset.matmode);
+      });
+    });
+  });
+
+  $$("[data-fornmode]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      $$("[data-fornmode]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["dir", "new"].forEach(m => {
+        $(`#forn-mode-${m}`)?.classList.toggle("hidden", m !== btn.dataset.fornmode);
+      });
+    });
+  });
+
+  $$("[data-cotmode]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      $$("[data-cotmode]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      ["manual", "import", "historico"].forEach(m => {
+        $(`#cot-mode-${m}`)?.classList.toggle("hidden", m !== btn.dataset.cotmode);
+      });
+    });
+  });
+
+  // Botão Limpar Base de Itens (com confirmação dupla na própria tela)
+  $("#btn-limpar-base-materiais")?.addEventListener("click", () => {
+    $("#confirmar-limpar-base-box")?.classList.remove("hidden");
+  });
+
+  $("#btn-cancelar-limpar-base")?.addEventListener("click", () => {
+    $("#confirmar-limpar-base-box")?.classList.add("hidden");
+  });
+
+  $("#btn-confirmar-limpar-base")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    setBotaoCarregando(btn, true, "Limpando base...");
+    try {
+      await apiJson("/materiais", { method: "DELETE" });
+      $("#confirmar-limpar-base-box")?.classList.add("hidden");
+      state.materialSelecionado = null;
+      showToast("Base de materiais limpa com sucesso.", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err, "Erro ao limpar base de itens."), "error");
+    } finally {
+      setBotaoCarregando(btn, false);
+    }
+  });
+
+  // Atualizar Specs Pendentes
+  $("#btn-preencher-specs")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    setBotaoCarregando(btn, true, "Analisando specs...");
+    try {
+      const res = await apiJson("/materiais/preencher-specs", { method: "POST" });
+      showToast(`Especificações atualizadas em ${res?.atualizados ?? 0} material(is).`, "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    } finally {
+      setBotaoCarregando(btn, false);
+    }
+  });
+
+  // Importar Base de Itens (.xlsx)
+  $("#form-import-base")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const nome = String(fd.get("descricao") || "").trim();
-    if (!nome) {
-      showToast("Informe a descrição do material.", "warning");
+    const fileInput = $("#arq-base-itens");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      setFeedbackBox("#import-base-feedback", "Selecione uma planilha .xlsx antes de importar.", "error");
+      showToast("Selecione uma planilha .xlsx.", "error");
       return;
     }
 
-    const payload = {
-      codigo: String(fd.get("codigo") || "").trim() || null,
-      nome,
-      descricao: nome,
-      unidade: "UN",
-      categoria: String(fd.get("categoria") || "").trim() || classificarGrupoLocal(nome),
-      grupo_tecnico: String(fd.get("categoria") || "").trim() || classificarGrupoLocal(nome),
-      dn: String(fd.get("dn") || "").trim() || null,
-      pn: String(fd.get("pn") || "").trim() || null,
-      material_fabricacao: String(fd.get("material_fabricacao") || "").trim() || null,
-      tipo_conexao: String(fd.get("tipo_conexao") || "").trim() || null,
-      acionamento: String(fd.get("acionamento") || "").trim() || null,
-      aplicacao: String(fd.get("aplicacao") || "").trim() || null,
-      fabricante: String(fd.get("fabricante") || "").trim() || null,
-      modelo: String(fd.get("modelo") || "").trim() || null,
-      especificacao: String(fd.get("descricao_tecnica") || "").trim() || null,
-      descricao_tecnica: String(fd.get("descricao_tecnica") || "").trim() || null,
-      status: String(fd.get("status") || "Em revisão").trim()
-    };
+    const btn = $("#btn-submit-import-base");
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("aba", $("#nome-aba-base")?.value || "Base de itens");
+    fd.append("nome_aba", $("#nome-aba-base")?.value || "Base de itens");
+    fd.append("atualizar_existentes", $("#sobrescrever-base")?.checked ? "true" : "false");
+
+    setBotaoCarregando(btn, true, "Importando base...");
+    setFeedbackBox("#import-base-feedback", "Lendo planilha e gravando materiais...", "info", true);
 
     try {
-      await apiRequest("/materiais", {
-        method: "POST",
-        body: JSON.stringify(payload)
-      });
-      showToast("Material cadastrado com sucesso.", "success");
-      e.currentTarget.reset();
-      await carregarTudo({ forcarRede: true });
+      const res = await apiForm("/materiais/importar", fd);
+      const msg = `Importação concluída: ${res?.inseridos ?? 0} inserido(s), ${res?.atualizados ?? 0} atualizado(s).`;
+      setFeedbackBox("#import-base-feedback", msg, "success", false);
+      showToast(msg, "success");
+      if (fileInput) fileInput.value = "";
+      await carregarTudo(true);
     } catch (err) {
-      showToast(`Erro ao salvar material: ${err.message}`, "error");
+      const msgErr = extrairMensagemErro(err, "Erro ao importar Base de itens.");
+      setFeedbackBox("#import-base-feedback", msgErr, "error", false);
+      showToast(msgErr, "error");
+    } finally {
+      setBotaoCarregando(btn, false);
     }
+  });
+
+  // Cadastro, edição e exclusão de materiais
+  $("#busca-gestao-mat")?.addEventListener("input", renderGestaoMateriais);
+  $("#filtro-status-gestao-mat")?.addEventListener("change", renderGestaoMateriais);
+
+  $("#lista-gestao-mat")?.addEventListener("click", (e) => {
+    const card = e.target.closest("[data-edit-mat-id]");
+    if (card) abrirEdicaoMaterial(Number(card.dataset.editMatId));
+  });
+
+  $("#form-novo-material")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const fd = new FormData(form);
+    const payload = Object.fromEntries(fd.entries());
+    try {
+      await apiJson("/materiais", { method: "POST", body: JSON.stringify(payload) });
+      form.reset();
+      showToast("Material cadastrado com sucesso!", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    }
+  });
+
+  $("#form-edicao-mat-container")?.addEventListener("submit", async (e) => {
+    if (e.target.id !== "form-editar-material") return;
+    e.preventDefault();
+    const matId = e.target.dataset.matId;
+    const payload = Object.fromEntries(new FormData(e.target).entries());
+    try {
+      await apiJson(`/materiais/${matId}`, { method: "PUT", body: JSON.stringify(payload) });
+      showToast("Material atualizado!", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    }
+  });
+
+  $("#form-edicao-mat-container")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("#btn-excluir-mat-edicao");
+    if (!btn) return;
+    try {
+      await apiJson(`/materiais/${btn.dataset.matId}`, { method: "DELETE" });
+      $("#form-edicao-mat-container").innerHTML = `<p class="muted-text">Material excluído.</p>`;
+      showToast("Material excluído.", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    }
+  });
+
+  // Fornecedores
+  $("#busca-gestao-forn")?.addEventListener("input", renderGestaoFornecedores);
+  $("#lista-gestao-forn")?.addEventListener("click", (e) => {
+    const card = e.target.closest("[data-edit-forn-id]");
+    if (card) abrirEdicaoFornecedor(Number(card.dataset.editFornId));
   });
 
   $("#form-novo-fornecedor")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const razao = String(fd.get("razao_social") || "").trim();
-    if (!razao) {
-      showToast("Informe a razão social do fornecedor.", "warning");
-      return;
-    }
-
+    const form = e.currentTarget;
+    const payload = Object.fromEntries(new FormData(form).entries());
     try {
-      await apiRequest("/fornecedores", {
-        method: "POST",
-        body: JSON.stringify({
-          nome: razao,
-          razao_social: razao,
-          nome_fantasia: String(fd.get("nome_fantasia") || "").trim() || null,
-          cnpj: String(fd.get("cnpj") || "").trim() || null,
-          contato: String(fd.get("contato") || "").trim() || null,
-          email: String(fd.get("email") || "").trim() || null,
-          telefone: String(fd.get("telefone") || "").trim() || null,
-          site: String(fd.get("site") || "").trim() || null,
-          observacoes: String(fd.get("observacoes") || "").trim() || null
-        })
-      });
-      showToast("Fornecedor cadastrado.", "success");
-      e.currentTarget.reset();
-      await carregarTudo({ forcarRede: true });
+      await apiJson("/fornecedores", { method: "POST", body: JSON.stringify(payload) });
+      form.reset();
+      showToast("Fornecedor salvo com sucesso!", "success");
+      await carregarTudo(true);
     } catch (err) {
-      showToast(`Erro ao salvar fornecedor: ${err.message}`, "error");
+      showToast(extrairMensagemErro(err), "error");
+    }
+  });
+
+  $("#form-edicao-forn-container")?.addEventListener("submit", async (e) => {
+    if (e.target.id !== "form-editar-fornecedor") return;
+    e.preventDefault();
+    const fornId = e.target.dataset.fornId;
+    const payload = Object.fromEntries(new FormData(e.target).entries());
+    try {
+      await apiJson(`/fornecedores/${fornId}`, { method: "PUT", body: JSON.stringify(payload) });
+      showToast("Fornecedor atualizado!", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    }
+  });
+
+  $("#form-edicao-forn-container")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("#btn-excluir-forn-edicao");
+    if (!btn) return;
+    try {
+      await apiJson(`/fornecedores/${btn.dataset.fornId}`, { method: "DELETE" });
+      $("#form-edicao-forn-container").innerHTML = `<p class="muted-text">Fornecedor excluído.</p>`;
+      showToast("Fornecedor excluído.", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    }
+  });
+
+  // Vínculos
+  $("#btn-sincronizar-vinc")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    setBotaoCarregando(btn, true, "Sincronizando...");
+    try {
+      const res = await apiJson("/vinculos/sincronizar", { method: "POST" });
+      showToast(`Sincronização concluída: ${res?.criados ?? 0} vínculo(s) criado(s).`, "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    } finally {
+      setBotaoCarregando(btn, false);
     }
   });
 
   $("#form-novo-vinculo")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const material_id = Number(fd.get("material_id") || 0);
-    const fornecedor_id = Number(fd.get("fornecedor_id") || 0);
-    if (!material_id || !fornecedor_id) {
-      showToast("Selecione o material e o fornecedor.", "warning");
-      return;
-    }
-
+    const form = e.currentTarget;
+    const payload = Object.fromEntries(new FormData(form).entries());
+    payload.material_id = Number(payload.material_id);
+    payload.fornecedor_id = Number(payload.fornecedor_id);
     try {
-      await apiRequest("/vinculos", {
-        method: "POST",
-        body: JSON.stringify({
-          material_id,
-          fornecedor_id,
-          tipo_relacao: String(fd.get("tipo_relacao") || "Fornecedor").trim(),
-          fabricante_ofertado: String(fd.get("fabricante_ofertado") || "").trim() || null,
-          data_interacao: String(fd.get("data_interacao") || "").trim() || null
-        })
-      });
-      showToast("Vínculo criado com sucesso.", "success");
-      await carregarTudo({ forcarRede: true });
+      await apiJson("/vinculos", { method: "POST", body: JSON.stringify(payload) });
+      form.reset();
+      showToast("Vínculo salvo!", "success");
+      await carregarTudo(true);
     } catch (err) {
-      showToast(`Erro ao criar vínculo: ${err.message}`, "error");
+      showToast(extrairMensagemErro(err), "error");
     }
   });
 
-  const formImportBase = $("#form-importar-base") || $("#form-import-base");
-  formImportBase?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const inputFile =
-      $("#arquivo-base-itens") ||
-      $("#planilha-base") ||
-      $("#arq-base-itens") ||
-      e.currentTarget.querySelector('input[type="file"]');
-    const file = inputFile?.files?.[0];
-    if (!file) {
-      showToast("Selecione a planilha (.xlsx) da Base de itens.", "warning");
-      return;
-    }
-
-    const nomeAba =
-      ($("#nome-aba-base")?.value || $("#aba-base-itens")?.value || "Base de itens").trim() ||
-      "Base de itens";
-    const atualizarExistentes = Boolean(
-      $("#atualizar-base-existentes")?.checked ?? $("#sobrescrever-base")?.checked ?? true
-    );
-
-    const fd = new FormData();
-    fd.append("file", file);
-    fd.append("aba", nomeAba);
-    fd.append("nome_aba", nomeAba);
-    fd.append("atualizar_existentes", String(atualizarExistentes));
-
-    const msgBox =
-      $("#msg-importar-base") || $("#resultado-importar-base") || $("#import-base-feedback");
-
-    try {
-      const res = await apiRequest("/materiais/importar", {
-        method: "POST",
-        body: fd
-      });
-      const resumo = `Importação concluída: ${res.inseridos || 0} novo(s), ${
-        res.atualizados || 0
-      } atualizado(s).`;
-      if (msgBox) {
-        msgBox.className = "import-feedback success";
-        msgBox.textContent = resumo;
-      }
-      showToast(resumo, "success");
-      await carregarTudo({ forcarRede: true });
-    } catch (err) {
-      if (msgBox) {
-        msgBox.className = "import-feedback error";
-        msgBox.textContent = `Erro: ${err.message}`;
-      }
-      showToast(`Erro na importação: ${err.message}`, "error");
-    }
-  });
-
-  const rascunhoItens = [];
-  const renderRascunhoCotacao = () => {
-    const tbody = $("#cot-draft-tbody");
-    const totalEl = $("#cot-draft-total");
-    if (!tbody) return;
-    if (!rascunhoItens.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum item adicionado ainda.</td></tr>`;
-      if (totalEl) totalEl.textContent = `Total da Cotação: ${formatBRL(0)}`;
-      return;
-    }
-    const soma = rascunhoItens.reduce((acc, item) => acc + item.valor_total, 0);
-    tbody.innerHTML = rascunhoItens
-      .map(
-        (it, idx) => `
-        <tr>
-          <td>${escapeHtml(it.descricao)}</td>
-          <td>${formatNum(it.quantidade)}</td>
-          <td>${escapeHtml(it.unidade)}</td>
-          <td>${formatBRL(it.valor_unitario)}</td>
-          <td>${formatBRL(it.valor_total)}</td>
-          <td>${escapeHtml(it.prazo_entrega || "—")}</td>
-          <td><button type="button" class="btn-link-danger" data-rm-idx="${idx}">Remover</button></td>
-        </tr>`
-      )
-      .join("");
-    if (totalEl) totalEl.textContent = `Total da Cotação: ${formatBRL(soma)}`;
-  };
-
-  $("#cot-draft-tbody")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-rm-idx]");
+  $("#tabela-vinculos-tbody")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-del-vinc-id]");
     if (!btn) return;
-    rascunhoItens.splice(Number(btn.getAttribute("data-rm-idx")), 1);
-    renderRascunhoCotacao();
+    try {
+      await apiJson(`/vinculos/${btn.dataset.delVincId}`, { method: "DELETE" });
+      showToast("Vínculo removido.", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
+    }
   });
 
+  // Cotação Manual
   $("#btn-add-cot-item")?.addEventListener("click", () => {
-    const matSel = $("#cot-item-mat");
-    const matId = Number(matSel?.value || 0) || null;
-    const matObj = matId ? state.indices.materiaisPorId.get(matId) : null;
-    const descricao = (
-      matObj?.nome ||
-      matObj?.descricao ||
-      matSel?.selectedOptions?.[0]?.textContent ||
-      ""
-    ).trim();
-    const quantidade = Number($("#cot-item-qtd")?.value || 1) || 1;
-    const unidade = ($("#cot-item-unid")?.value || "UN").trim() || "UN";
-    const valor_unitario = Number($("#cot-item-preco")?.value || 0);
-    const prazo_entrega = ($("#cot-item-prazo")?.value || "").trim() || null;
-    const observacoes = ($("#cot-item-obs")?.value || "").trim() || null;
+    const matId = Number($("#cot-item-mat")?.value || 0);
+    const mat = state.indices.materiaisPorId.get(matId);
+    const qtd = Number($("#cot-item-qtd")?.value || 0);
+    const unid = String($("#cot-item-unid")?.value || "UN").trim() || "UN";
+    const preco = Number($("#cot-item-preco")?.value || 0);
+    const prazo = String($("#cot-item-prazo")?.value || "").trim();
+    const obs = String($("#cot-item-obs")?.value || "").trim();
 
-    if (!descricao || valor_unitario <= 0) {
-      showToast("Selecione um material e informe um preço unitário maior que zero.", "warning");
+    if (!mat) {
+      showToast("Selecione um material para incluir na cotação.", "error");
+      return;
+    }
+    if (qtd <= 0 || preco <= 0) {
+      showToast("Informe quantidade e preço unitário maiores que zero.", "error");
       return;
     }
 
-    const valor_total = Number((quantidade * valor_unitario).toFixed(2));
-    rascunhoItens.push({
-      material_id: matId,
-      descricao,
-      quantidade,
-      unidade,
-      valor_unitario,
-      preco_unitario: valor_unitario,
-      valor_total,
-      prazo_entrega,
-      observacoes,
-      criar_novo_material: !matId
+    state.rascunhoCotacao.push({
+      material_id: mat.id,
+      descricao: mat.nome || mat.descricao,
+      quantidade: qtd,
+      unidade: unid,
+      valor_unitario: preco,
+      valor_total: round2(qtd * preco),
+      prazo_entrega: prazo,
+      observacoes: obs
     });
-    renderRascunhoCotacao();
+
     if ($("#cot-item-preco")) $("#cot-item-preco").value = "";
     if ($("#cot-item-obs")) $("#cot-item-obs").value = "";
+    renderRascunhoCotacaoManual();
   });
 
-  $("#btn-salvar-cotacao-manual")?.addEventListener("click", async () => {
-    const processo = ($("#cot-man-processo")?.value || "").trim();
-    const data_emissao = ($("#cot-man-data")?.value || "").trim();
-    const fornNovo = ($("#cot-man-forn-novo")?.value || "").trim();
-    const fornSelText = ($("#cot-man-forn-select")?.selectedOptions?.[0]?.textContent || "").trim();
-    const fornecedor = fornNovo || fornSelText;
-    const observacoes = ($("#cot-man-obs")?.value || "").trim();
+  $("#cot-draft-tbody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-rm-draft-idx]");
+    if (!btn) return;
+    state.rascunhoCotacao.splice(Number(btn.dataset.rmDraftIdx), 1);
+    renderRascunhoCotacaoManual();
+  });
 
-    if (!processo) {
-      showToast("Informe o processo / requisição.", "warning");
+  $("#btn-salvar-cotacao-manual")?.addEventListener("click", async (e) => {
+    if (!state.rascunhoCotacao.length) {
+      showToast("Adicione pelo menos um item à cotação.", "error");
       return;
     }
-    if (!rascunhoItens.length) {
-      showToast("Adicione pelo menos um item à cotação.", "warning");
+    const fornId = Number($("#cot-man-forn-select")?.value || 0);
+    const fornObj = state.indices.fornecedoresPorId.get(fornId);
+    const fornNovo = String($("#cot-man-forn-novo")?.value || "").trim();
+    const fornNome = fornNovo || fornObj?.razao_social || fornObj?.nome || "";
+
+    if (!fornNome) {
+      showToast("Selecione um fornecedor cadastrado ou digite o nome de um novo.", "error");
       return;
     }
+
+    const btn = e.currentTarget;
+    setBotaoCarregando(btn, true, "Salvando cotação...");
+    setFeedbackBox("#cot-manual-feedback", "Gravando cotação...", "info", true);
 
     try {
-      await apiRequest("/cotacoes/importar-json", {
+      const payload = {
+        cabecalho: {
+          fornecedor: fornNome,
+          numero: String($("#cot-man-processo")?.value || "").trim(),
+          processo: String($("#cot-man-processo")?.value || "").trim(),
+          data_emissao: String($("#cot-man-data")?.value || "").trim(),
+          observacoes: String($("#cot-man-obs")?.value || "").trim()
+        },
+        permitir_duplicado: true,
+        itens: state.rascunhoCotacao.map(it => ({
+          ...it,
+          fornecedor_id: fornId || null
+        }))
+      };
+
+      const res = await apiJson("/cotacoes/importar-json", {
         method: "POST",
-        body: JSON.stringify({
-          cabecalho: {
-            fornecedor,
-            numero: processo,
-            processo,
-            data_emissao,
-            observacoes
-          },
-          permitir_duplicado: true,
-          itens: rascunhoItens
-        })
+        body: JSON.stringify(payload)
       });
-      rascunhoItens.length = 0;
-      renderRascunhoCotacao();
-      $("#form-cotacao-manual")?.reset();
-      showToast("Cotação manual salva com sucesso!", "success");
-      await carregarTudo({ forcarRede: true });
+
+      state.rascunhoCotacao = [];
+      renderRascunhoCotacaoManual();
+      const msg = `Cotação #${res?.cotacao_id || ""} salva com ${res?.itens_importados || 0} item(ns)!`;
+      setFeedbackBox("#cot-manual-feedback", msg, "success", false);
+      showToast(msg, "success");
+      await carregarTudo(true);
     } catch (err) {
-      showToast(`Erro ao salvar cotação: ${err.message}`, "error");
+      const msgErr = extrairMensagemErro(err, "Erro ao salvar cotação.");
+      setFeedbackBox("#cot-manual-feedback", msgErr, "error", false);
+      showToast(msgErr, "error");
+    } finally {
+      setBotaoCarregando(btn, false);
     }
   });
 
-  const formUploadCot = $("#form-upload-pdf") || $("#form-import-cotacao");
-  formUploadCot?.addEventListener("submit", async (e) => {
+  // Importação de Cotação (PDF / XLSX / CSV)
+  $("#form-import-cotacao")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const inputFile =
-      $("#arquivo-cotacao-pdf") ||
-      $("#pdf-cotacao-file") ||
-      $("#arq-cotacao") ||
-      e.currentTarget.querySelector('input[type="file"]');
-    const file = inputFile?.files?.[0];
+    const fileInput = $("#arq-cotacao");
+    const file = fileInput?.files?.[0];
     if (!file) {
-      showToast("Selecione um arquivo PDF ou planilha (.xlsx/.csv).", "warning");
+      setFeedbackBox("#import-cot-feedback", "Selecione um arquivo PDF, XLSX ou CSV.", "error");
+      showToast("Selecione um arquivo de cotação.", "error");
       return;
     }
 
-    const nomeLow = (file.name || "").toLowerCase();
+    const btn = $("#btn-submit-import-cotacao");
+    const nomeLower = file.name.toLowerCase();
+    const cabPadrao = {
+      fornecedor: String($("#forn-padrao-cotacao")?.value || "").trim(),
+      numero: String($("#proc-import-cotacao")?.value || "").trim(),
+      data_emissao: String($("#data-import-cotacao")?.value || "").trim(),
+      frete: String($("#frete-import-cotacao")?.value || "").trim()
+    };
+
+    setBotaoCarregando(btn, true, "Lendo arquivo...");
+    setFeedbackBox("#import-cot-feedback", "Processando arquivo para conferência...", "info", true);
+
     try {
-      if (nomeLow.endsWith(".pdf")) {
+      let preview;
+      if (nomeLower.endsWith(".pdf")) {
         const fd = new FormData();
         fd.append("file", file);
-        const preview = await apiRequest("/cotacoes/pdf/preview", {
-          method: "POST",
-          body: fd
-        });
-        const procInput = ($("#proc-import-cotacao")?.value || "").trim();
-        const dataInput = ($("#data-import-cotacao")?.value || "").trim();
-        const fornInput = ($("#forn-padrao-cotacao")?.value || "").trim();
-        const freteInput = ($("#frete-import-cotacao")?.value || "").trim();
+        preview = await apiForm("/cotacoes/pdf/preview", fd);
         preview.cabecalho = {
-          ...(preview.cabecalho || {}),
-          numero: procInput || preview.cabecalho?.numero || "",
-          data_emissao: dataInput || preview.cabecalho?.data_emissao || "",
-          fornecedor: fornInput || preview.cabecalho?.fornecedor || "",
-          frete: freteInput || preview.cabecalho?.frete || ""
+          fornecedor: preview.cabecalho?.fornecedor || cabPadrao.fornecedor,
+          numero: preview.cabecalho?.numero || cabPadrao.numero,
+          data_emissao: preview.cabecalho?.data_emissao || cabPadrao.data_emissao,
+          frete: preview.cabecalho?.frete || cabPadrao.frete
         };
-        renderPreviewCotacao(preview);
-        showToast(
-          `Pré-visualização gerada (${preview.itens?.length || 0} itens encontrados).`,
-          "info"
-        );
       } else {
-        const preview = await lerArquivoPlanilhaParaPreview(file);
-        renderPreviewCotacao(preview);
-        showToast(
-          `Planilha carregada para conferência (${preview.itens?.length || 0} itens).`,
-          "info"
-        );
+        preview = await lerPlanilhaCotacaoLocal(file, $("#nome-aba-cotacao")?.value, cabPadrao);
       }
+
+      abrirPainelPreviewCotacao(preview);
+      setFeedbackBox("#import-cot-feedback", "Leitura concluída! Confira os itens abaixo e clique em Confirmar.", "success", false);
     } catch (err) {
-      showToast(`Erro ao ler arquivo: ${err.message}`, "error");
+      const msgErr = extrairMensagemErro(err, "Erro ao ler arquivo de cotação.");
+      setFeedbackBox("#import-cot-feedback", msgErr, "error", false);
+      showToast(msgErr, "error");
+    } finally {
+      setBotaoCarregando(btn, false);
     }
   });
 
   $("#btn-cancelar-preview")?.addEventListener("click", () => {
-    $("#pdf-preview-panel")?.classList.add("hidden");
-    $("#preview-cotacao-wrap")?.classList.add("hidden");
     state.pdfPreview = null;
+    $("#pdf-preview-panel")?.classList.add("hidden");
   });
 
-  const btnConfirmarImport =
-    $("#btn-confirmar-importacao-cotacao") || $("#btn-confirmar-preview");
-  btnConfirmarImport?.addEventListener("click", async () => {
-    const itens = coletarItensPreviewEditados();
-    if (!itens.length) {
-      showToast("Marque pelo menos um item válido para importar.", "warning");
+  $("#btn-confirmar-preview")?.addEventListener("click", async (e) => {
+    if (!state.pdfPreview) return;
+    const rows = $$("#pdf-preview-rows tr");
+    const criarNovos = Boolean($("#criar-mat-faltantes")?.checked);
+    const itensSelecionados = [];
+
+    rows.forEach((tr) => {
+      const idx = Number(tr.dataset.previewIdx);
+      const orig = state.pdfPreview.itens?.[idx] || {};
+      const incluir = tr.querySelector('[data-field="incluir"]')?.checked;
+      if (!incluir) return;
+
+      const qtd = Number(tr.querySelector('[data-field="quantidade"]')?.value || 1) || 1;
+      const vUnit = Number(tr.querySelector('[data-field="valor_unitario"]')?.value || 0) || 0;
+      const vTot = Number(tr.querySelector('[data-field="valor_total"]')?.value || 0) || round2(qtd * vUnit);
+
+      itensSelecionados.push({
+        material_id: orig.material_id || null,
+        criar_novo_material: criarNovos && !orig.material_id,
+        aprovado_revisado: true,
+        tag: tr.querySelector('[data-field="tag"]')?.value || orig.tag || null,
+        descricao: tr.querySelector('[data-field="descricao"]')?.value || orig.descricao || "",
+        quantidade: qtd,
+        unidade: tr.querySelector('[data-field="unidade"]')?.value || orig.unidade || "UN",
+        valor_unitario: vUnit,
+        valor_total: vTot,
+        prazo_entrega: tr.querySelector('[data-field="prazo_entrega"]')?.value || orig.prazo_entrega || null,
+        fabricante: tr.querySelector('[data-field="fabricante"]')?.value || orig.fabricante || null,
+        dn: orig.dn || null,
+        de: orig.de || null,
+        pn: orig.pn || null,
+        modelo: orig.modelo || null
+      });
+    });
+
+    if (!itensSelecionados.length) {
+      showToast("Marque pelo menos um item para importar.", "error");
       return;
     }
 
-    const payload = {
-      cabecalho: {
-        fornecedor:
-          ($("#prev-fornecedor")?.value || $("#forn-padrao-cotacao")?.value || "").trim(),
-        numero:
-          ($("#prev-numero")?.value || $("#proc-import-cotacao")?.value || "").trim(),
-        data_emissao:
-          ($("#prev-data")?.value || $("#data-import-cotacao")?.value || "").trim(),
-        frete:
-          ($("#prev-frete")?.value || $("#frete-import-cotacao")?.value || "").trim(),
-        observacoes: ""
-      },
-      hash_arquivo: state.pdfPreview?.hash_arquivo || null,
-      nome_arquivo: state.pdfPreview?.nome_arquivo || null,
-      permitir_duplicado: true,
-      itens
-    };
-
+    const btn = e.currentTarget;
+    setBotaoCarregando(btn, true, "Gravando cotação...");
     try {
-      const res = await apiRequest("/cotacoes/importar-json", {
+      const res = await apiJson("/cotacoes/importar-json", {
         method: "POST",
-        body: JSON.stringify(payload)
+        body: JSON.stringify({
+          cabecalho: state.pdfPreview.cabecalho || {},
+          hash_arquivo: state.pdfPreview.hash_arquivo || null,
+          nome_arquivo: state.pdfPreview.nome_arquivo || null,
+          permitir_duplicado: true,
+          itens: itensSelecionados
+        })
       });
-      showToast(
-        `Cotação importada com ${res.itens_importados || itens.length} item(ns)!`,
-        "success"
-      );
-      $("#preview-cotacao-wrap")?.classList.add("hidden");
-      $("#pdf-preview-panel")?.classList.add("hidden");
+
       state.pdfPreview = null;
-      await carregarTudo({ forcarRede: true });
+      $("#pdf-preview-panel")?.classList.add("hidden");
+      if ($("#arq-cotacao")) $("#arq-cotacao").value = "";
+      const msg = `Cotação #${res?.cotacao_id || ""} importada com ${res?.itens_importados || 0} item(ns)!`;
+      setFeedbackBox("#import-cot-feedback", msg, "success", false);
+      showToast(msg, "success");
+      await carregarTudo(true);
     } catch (err) {
-      showToast(`Erro ao gravar cotação: ${err.message}`, "error");
+      showToast(extrairMensagemErro(err, "Erro ao importar cotação."), "error");
+    } finally {
+      setBotaoCarregando(btn, false);
+    }
+  });
+
+  // Histórico de Cotações
+  $("#busca-cotacoes")?.addEventListener("input", renderHistoricoCotacoes);
+  $("#btn-atualizar-cotacoes")?.addEventListener("click", () => carregarTudo(true));
+
+  $("#lista-cotacoes")?.addEventListener("click", (e) => {
+    const card = e.target.closest("[data-cot-id]");
+    if (card) abrirDetalheCotacao(Number(card.dataset.cotId));
+  });
+
+  $("#detalhe-cotacao-container")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("#btn-excluir-cotacao");
+    if (!btn) return;
+    try {
+      await apiJson(`/cotacoes/${btn.dataset.cotId}`, { method: "DELETE" });
+      $("#detalhe-cotacao-container").innerHTML = `<p class="muted-text">Cotação excluída.</p>`;
+      showToast("Cotação excluída.", "success");
+      await carregarTudo(true);
+    } catch (err) {
+      showToast(extrairMensagemErro(err), "error");
     }
   });
 }
 
+// ============================================================================
+// INICIALIZAÇÃO
+// ============================================================================
 document.addEventListener("DOMContentLoaded", () => {
   bindEventos();
-  ativarViewPrincipal("catalogo");
   carregarTudo();
 });
