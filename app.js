@@ -385,32 +385,22 @@ function renderizarViewsNecessarias(viewAlvo = state.viewAtual) {
     v === "fornecedores" ||
     v === "vinculos"
   ) {
-    if (state.sujas.gestaoMateriais) {
-      renderGestaoMateriais();
-      state.sujas.gestaoMateriais = false;
-    }
-    if (state.sujas.gestaoFornecedores) {
-      renderGestaoFornecedores();
-      state.sujas.gestaoFornecedores = false;
-    }
-    if (state.sujas.vinculos) {
-      renderVinculos();
-      state.sujas.vinculos = false;
-    }
+    renderGestaoMateriais();
+    renderGestaoFornecedores();
+    renderVinculos();
+    state.sujas.gestaoMateriais = false;
+    state.sujas.gestaoFornecedores = false;
+    state.sujas.vinculos = false;
   }
 
   if (v === "cotacoes" || v === "historico") {
-    if (state.sujas.historicoCotacoes) {
-      renderHistoricoCotacoes();
-      state.sujas.historicoCotacoes = false;
-    }
+    renderHistoricoCotacoes();
+    state.sujas.historicoCotacoes = false;
   }
 
   if (v === "comparativo") {
-    if (state.sujas.comparativo) {
-      renderComparativoGeral();
-      state.sujas.comparativo = false;
-    }
+    renderComparativoGeral();
+    state.sujas.comparativo = false;
   }
 }
 
@@ -432,11 +422,13 @@ function aplicarDadosNoEstado(dados) {
   reconstruirIndices();
   marcarTodasViewsSujas();
 
-  try {
-    renderizarViewsNecessarias(state.viewAtual);
-  } catch (err) {
-    console.error("[Central] Falha ao renderizar views:", err);
-  }
+  requestAnimationFrame(() => {
+    try {
+      renderizarViewsNecessarias(state.viewAtual);
+    } catch (err) {
+      console.error("[Central] Falha ao renderizar views:", err);
+    }
+  });
 }
 
 async function carregarTudo({ forcarRede = false } = {}) {
@@ -457,7 +449,7 @@ async function carregarTudo({ forcarRede = false } = {}) {
   }
 
   try {
-    const boot = await apiRequest("/bootstrap");
+    const boot = await apiRequest("/bootstrap", {}, 1);
     aplicarDadosNoEstado(boot);
     try {
       localStorage.setItem(CACHE_BOOTSTRAP_KEY, JSON.stringify(boot));
@@ -467,11 +459,11 @@ async function carregarTudo({ forcarRede = false } = {}) {
   } catch (err) {
     try {
       const [materiais, fornecedores, vinculos, cotacoes, comparativo] = await Promise.all([
-        apiRequest("/materiais"),
-        apiRequest("/fornecedores"),
-        apiRequest("/vinculos"),
-        apiRequest("/cotacoes"),
-        apiRequest("/comparativo")
+        apiRequest("/materiais", {}, 1),
+        apiRequest("/fornecedores", {}, 1),
+        apiRequest("/vinculos", {}, 1),
+        apiRequest("/cotacoes", {}, 1),
+        apiRequest("/comparativo", {}, 1)
       ]);
       const fallbackData = { materiais, fornecedores, vinculos, cotacoes, comparativo };
       aplicarDadosNoEstado(fallbackData);
@@ -1430,10 +1422,14 @@ function ativarViewPrincipal(viewName) {
 
   const secoes = $$("[id^='view-'], [id^='secao-'], .view-section, .page-section");
   let encontrouSecao = false;
+  let secaoAtiva = null;
   for (const sec of secoes) {
     const secId = sec.id.replace(/^view-/, "").replace(/^secao-/, "");
     const match = secId === limpo;
-    if (match) encontrouSecao = true;
+    if (match) {
+      encontrouSecao = true;
+      secaoAtiva = sec;
+    }
     sec.classList.toggle("hidden", !match);
     if (sec.style) {
       sec.style.display = match ? "" : "none";
@@ -1441,8 +1437,25 @@ function ativarViewPrincipal(viewName) {
   }
 
   if (!encontrouSecao && $("#view-catalogo")) {
-    $("#view-catalogo").classList.remove("hidden");
-    $("#view-catalogo").style.display = "";
+    secaoAtiva = $("#view-catalogo");
+    secaoAtiva.classList.remove("hidden");
+    secaoAtiva.style.display = "";
+  }
+
+  if (secaoAtiva) {
+    const paineisInternos = $$("[id^='tab-'], [id^='subtab-'], .tab-panel, .subtab-panel", secaoAtiva);
+    if (paineisInternos.length > 0) {
+      const jaTemVisivel = paineisInternos.some(
+        (p) => !p.classList.contains("hidden") && p.style.display !== "none"
+      );
+      if (!jaTemVisivel) {
+        paineisInternos.forEach((p, idx) => {
+          const mostrar = idx === 0;
+          p.classList.toggle("hidden", !mostrar);
+          if (p.style) p.style.display = mostrar ? "" : "none";
+        });
+      }
+    }
   }
 
   renderizarViewsNecessarias(limpo);
@@ -1484,21 +1497,23 @@ function exportarCatalogoCsv() {
   }
 
   const linhas = [
-    ["Codigo", "Descricao", "Categoria", "Unidade", "Status", "Menor Preco", "Fornecedor"].join(";")
+    ["Codigo", "Nome", "Categoria", "Unidade", "Menor Preco", "Melhor Fornecedor", "Status"]
+      .map((col) => `"${String(col).replace(/"/g, '""')}"`)
+      .join(";")
   ];
 
   for (const m of lista) {
-    const p = resumoPrecoMaterial(m.id);
+    const preco = resumoPrecoMaterial(m.id);
     const cols = [
       m.codigo || "",
       m.nome || m.descricao || "",
       labelGrupoTecnico(m.categoria || m.grupo_tecnico),
       m.unidade || "UN",
-      m.status || "Em revisão",
-      p.menorPreco !== null ? String(p.menorPreco).replace(".", ",") : "",
-      p.melhorFornecedor || ""
-    ].map((v) => `"${String(v).replace(/"/g, '""')}"`);
-    linhas.push(cols.join(";"));
+      preco.menorPreco !== null ? preco.menorPreco.toFixed(2).replace(".", ",") : "",
+      preco.melhorFornecedor || "",
+      m.status || "Em revisão"
+    ];
+    linhas.push(cols.map((col) => `"${String(col).replace(/"/g, '""')}"`).join(";"));
   }
 
   const blob = new Blob(["\uFEFF" + linhas.join("\n")], {
@@ -1512,7 +1527,38 @@ function exportarCatalogoCsv() {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-  showToast("Catálogo exportado em CSV.", "success");
+  showToast("CSV exportado com sucesso.", "success");
+}
+
+function aplicarAutocompleteCampos() {
+  const campos = $$("input, select, textarea");
+  for (const el of campos) {
+    if (el.hasAttribute("autocomplete")) continue;
+
+    const pista = normalizarTextoBusca(
+      `${el.id || ""} ${el.name || ""} ${el.placeholder || ""} ${el.getAttribute("aria-label") || ""}`
+    );
+
+    if (!pista) continue;
+
+    if (/email|e-mail/.test(pista)) {
+      el.setAttribute("autocomplete", "email");
+    } else if (/telefone|fone|celular|whatsapp|tel/.test(pista)) {
+      el.setAttribute("autocomplete", "tel");
+    } else if (/cnpj|cpf|documento/.test(pista)) {
+      el.setAttribute("autocomplete", "off");
+    } else if (/fornecedor|razao|empresa|organizacao/.test(pista)) {
+      el.setAttribute("autocomplete", "organization");
+    } else if (/nome|contato|usuario|user/.test(pista)) {
+      el.setAttribute("autocomplete", "name");
+    } else if (/senha|password|pass/.test(pista)) {
+      el.setAttribute("autocomplete", "current-password");
+    } else if (/busca|pesquisa|filtro|buscar/.test(pista) || el.type === "search") {
+      el.setAttribute("autocomplete", "off");
+    } else {
+      el.setAttribute("autocomplete", "on");
+    }
+  }
 }
 
 function bindEventos() {
@@ -1858,6 +1904,7 @@ function bindEventos() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  aplicarAutocompleteCampos();
   bindEventos();
   ativarViewPrincipal("catalogo");
   carregarTudo();
