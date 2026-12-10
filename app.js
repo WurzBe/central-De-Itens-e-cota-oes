@@ -713,6 +713,7 @@ window.abrirDetalheMaterial = function (materialId) {
     state.indices.materiaisPorId.get(Number(materialId)) ||
     state.materiais.find((m) => Number(m.id) === Number(materialId));
   if (!mat) return;
+  const idAnterior = state.materialSelecionado?.id;
   state.materialSelecionado = mat;
 
   const painel = $("#painel-detalhe-material");
@@ -767,83 +768,8 @@ window.abrirDetalheMaterial = function (materialId) {
     }
   }
 
-  renderCatalogo();
-};
-
-function renderGestaoMateriais() {
-  const tbody = $("#tbody-gestao-materiais");
-  if (!tbody) return;
-
-  const busca = normalizarTextoBusca($("#busca-gestao-materiais")?.value || "");
-  const lista = busca
-    ? state.materiais.filter((m) =>
-        normalizarTextoBusca(
-          `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.categoria || ""} ${
-            m.status || ""
-          }`
-        ).includes(busca)
-      )
-    : state.materiais;
-
-  if (!lista.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="p-6 text-center text-slate-400">Nenhum material cadastrado.</td></tr>`;
-    return;
-  }
-
-  tbody.innerHTML = lista
-    .slice(0, 200)
-    .map(
-      (m) => `
-      <tr class="border-b border-slate-800/80 text-xs hover:bg-slate-800/40">
-        <td class="px-3 py-2 font-mono text-amber-400">${escapeHtml(m.codigo || "—")}</td>
-        <td class="px-3 py-2 font-medium text-slate-100">${escapeHtml(m.nome || m.descricao || "—")}</td>
-        <td class="px-3 py-2 text-slate-300">${escapeHtml(
-          labelGrupoTecnico(m.categoria || m.grupo_tecnico)
-        )}</td>
-        <td class="px-3 py-2 text-slate-400">${escapeHtml(m.unidade || "UN")}</td>
-        <td class="px-3 py-2">
-          <span class="rounded-full px-2 py-0.5 text-[11px] ${
-            normalizarTextoBusca(m.status || "").includes("valid")
-              ? "bg-emerald-500/15 text-emerald-300"
-              : "bg-amber-500/15 text-amber-300"
-          }">${escapeHtml(m.status || "Em revisão")}</span>
-        </td>
-        <td class="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
-          <button type="button" onclick="editarMaterialForm(${m.id})"
-            class="rounded-lg bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700">Editar</button>
-          <button type="button" onclick="excluirMaterial(${m.id})"
-            class="rounded-lg bg-rose-500/15 px-2.5 py-1 text-rose-300 hover:bg-rose-500/25">Excluir</button>
-        </td>
-      </tr>`
-    )
-    .join("");
-}
-
-window.editarMaterialForm = function (id) {
-  const m =
-    state.indices.materiaisPorId.get(Number(id)) ||
-    state.materiais.find((x) => Number(x.id) === Number(id));
-  if (!m) return;
-
-  if ($("#mat-edit-id")) $("#mat-edit-id").value = m.id;
-  if ($("#mat-codigo")) $("#mat-codigo").value = m.codigo || "";
-  if ($("#mat-nome")) $("#mat-nome").value = m.nome || m.descricao || "";
-  if ($("#mat-unidade")) $("#mat-unidade").value = m.unidade || "UN";
-  if ($("#mat-categoria")) $("#mat-categoria").value = m.categoria || m.grupo_tecnico || "";
-  if ($("#mat-especificacao")) $("#mat-especificacao").value = m.especificacao || "";
-  if ($("#mat-status")) $("#mat-status").value = m.status || "Em revisão";
-
-  $("#mat-nome")?.focus();
-  showToast(`Editando material #${m.id}`, "info");
-};
-
-window.excluirMaterial = async function (id) {
-  try {
-    await apiRequest(`/materiais/${id}`, { method: "DELETE" });
-    showToast("Material excluído com sucesso.", "success");
-    await carregarTudo({ forcarRede: true });
-  } catch (err) {
-    showToast(`Erro ao excluir material: ${err.message}`, "error");
+  if (Number(idAnterior) !== Number(mat.id)) {
+    renderCatalogo();
   }
 };
 
@@ -1629,11 +1555,20 @@ function bindEventos() {
     "#filtro-ordem",
     "#ordem-catalogo"
   ];
+  let buscaDebounceTimer = null;
   for (const sel of filtrosCatalogo) {
     const el = $(sel);
     if (el) {
       const evt = el.type === "text" || el.type === "search" ? "input" : "change";
       el.addEventListener(evt, () => {
+        if (evt === "input") {
+          clearTimeout(buscaDebounceTimer);
+          buscaDebounceTimer = setTimeout(() => {
+            state.paginaAtual = 1;
+            renderCatalogo();
+          }, 120);
+          return;
+        }
         state.paginaAtual = 1;
         renderCatalogo();
       });
