@@ -54,10 +54,19 @@ function formatCurrency(val) {
 function parseNumberBR(val) {
   if (typeof val === "number") return Number.isFinite(val) ? val : 0;
   if (val === null || val === undefined || val === "") return 0;
-  const s = String(val).trim().replace(/R\$\s*/gi, "").replace(/\s+/g, "");
+  const s = String(val)
+    .trim()
+    .replace(/R\$\s*/gi, "")
+    .replace(/[^\d.,-]/g, "");
   if (!s) return 0;
   if (s.includes(",") && s.includes(".")) {
-    const n = Number(s.replace(/\./g, "").replace(",", "."));
+    const lastComma = s.lastIndexOf(",");
+    const lastDot = s.lastIndexOf(".");
+    if (lastComma > lastDot) {
+      const n = Number(s.replace(/\./g, "").replace(",", "."));
+      return Number.isFinite(n) ? n : 0;
+    }
+    const n = Number(s.replace(/,/g, ""));
     return Number.isFinite(n) ? n : 0;
   }
   if (s.includes(",")) {
@@ -66,6 +75,88 @@ function parseNumberBR(val) {
   }
   const n = Number(s);
   return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Normaliza texto de cabeçalho (remove acentos, espaços extras e caracteres especiais)
+ */
+function normalizarCabecalho(txt) {
+  return String(txt || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+/**
+ * Detecta automaticamente qual linha da matriz contém o cabeçalho real da planilha,
+ * ignorando logotipos, títulos de empresa e linhas em branco no topo.
+ */
+function encontrarLinhaCabecalho(matriz, keywords) {
+  let melhorIdx = 0;
+  let maiorScore = 0;
+  const limite = Math.min(matriz.length, 25);
+
+  for (let i = 0; i < limite; i++) {
+    const row = matriz[i] || [];
+    let score = 0;
+    for (const cell of row) {
+      const norm = normalizarCabecalho(cell);
+      if (!norm) continue;
+      if (keywords.some((kw) => norm === kw || norm.includes(kw))) {
+        score += 1;
+      }
+    }
+    if (score > maiorScore) {
+      maiorScore = score;
+      melhorIdx = i;
+    }
+  }
+  return maiorScore >= 1 ? melhorIdx : 0;
+}
+
+/**
+ * Mapeia índices de colunas com base em sinônimos flexíveis
+ */
+function mapearColunas(headerRow, mapaSinonimos) {
+  const indices = {};
+  const headersNorm = headerRow.map(normalizarCabecalho);
+
+  for (const [campo, sinonimos] of Object.entries(mapaSinonimos)) {
+    // 1. Tentativa por correspondência exata
+    let idx = headersNorm.findIndex((h) => h && sinonimos.includes(h));
+    // 2. Tentativa por substring
+    if (idx === -1) {
+      idx = headersNorm.findIndex((h) => h && sinonimos.some((s) => h.includes(s)));
+    }
+    indices[campo] = idx;
+  }
+  return indices;
+}
+
+function parseCsvLinha(linha, sep) {
+  const cols = [];
+  let atual = "";
+  let emAspas = false;
+  for (let i = 0; i < linha.length; i++) {
+    const ch = linha[i];
+    if (ch === '"') {
+      if (emAspas && linha[i + 1] === '"') {
+        atual += '"';
+        i++;
+      } else {
+        emAspas = !emAspas;
+      }
+    } else if (ch === sep && !emAspas) {
+      cols.push(atual.trim());
+      atual = "";
+    } else {
+      atual += ch;
+    }
+  }
+  cols.push(atual.trim());
+  return cols;
 }
 
 function detectarAplicacaoMaterial(mat) {
@@ -339,7 +430,7 @@ function getMateriaisFiltrados() {
   });
 
   lista.sort((a, b) => {
-    if (ordem === "descricao_asc") return (a.nome || a.descricao || "").localeCompare(b.nome || a.descricao || "");
+    if (ordem === "descricao_asc") return (a.nome || a.descricao || "").localeCompare(b.nome || b.descricao || "");
     if (ordem === "descricao_desc") return (b.nome || b.descricao || "").localeCompare(a.nome || a.descricao || "");
     if (ordem === "categoria") return (a.categoria || a.grupo_tecnico || "").localeCompare(b.categoria || b.grupo_tecnico || "");
     if (ordem === "dn") return (Number(a.dn) || 0) - (Number(b.dn) || 0);
@@ -886,85 +977,334 @@ function garantirPainelBackup() {
   });
 }
 
+/**
+ * Leitura inteligente de tabelas de cotação (.xlsx, .xls, .csv, .txt):
+ * - Detecta cabeçalho mesmo após linhas de título/logotipo
+ * - Mapeia sinônimos (Descrição/Produto/Especificação, Qtd/Qtde, Un/Unid, Vl Unit/Preço, etc.)
+ * - Se não houver cabeçalho explícito, infere colunas pela estrutura dos dados
+ */
 async function lerArquivoCotacaoTabela(file, nomeAba) {
   const lower = file.name.toLowerCase();
+  let matriz = [];
+
   if (lower.endsWith(".csv") || lower.endsWith(".txt")) {
     const txt = await file.text();
-    const linhas = txt.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (linhas.length < 2) return [];
-    const sep = linhas[0].includes(";") ? ";" : ",";
-    const headers = linhas[0].split(sep).map((h) => h.trim().toLowerCase());
-    return linhas
-      .slice(1)
-      .map((ln) => {
-        const cols = ln.split(sep).map((c) => c.trim());
-        const obj = {};
-        headers.forEach((h, i) => {
-          obj[h] = cols[i] ?? "";
-        });
-        const descricao = String(obj.descricao || obj.descrição || obj.material || obj.item || obj.nome || "").trim();
-        const quantidade = parseNumberBR(obj.quantidade || obj.qtd || 1) || 1;
-        const unidade = String(obj.unidade || obj.un || obj.unid || "UN").trim() || "UN";
-        const valor_unitario = parseNumberBR(obj.valor_unitario || obj.preco_unitario || obj.preço_unitario || obj.unit || obj.valor || 0);
-        const valor_total = parseNumberBR(obj.valor_total || obj.total || 0) || Number((quantidade * valor_unitario).toFixed(4));
-        return { descricao, quantidade, unidade, valor_unitario, preco_unitario: valor_unitario, valor_total };
-      })
-      .filter((x) => x.descricao);
+    const linhas = txt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!linhas.length) return [];
+
+    // Detecta separador mais frequente na amostra inicial
+    const amostra = linhas.slice(0, 10).join("\n");
+    const countSemi = (amostra.match(/;/g) || []).length;
+    const countComma = (amostra.match(/,/g) || []).length;
+    const countTab = (amostra.match(/\t/g) || []).length;
+    let sep = ";";
+    if (countTab > countSemi && countTab > countComma) sep = "\t";
+    else if (countComma > countSemi) sep = ",";
+
+    matriz = linhas.map((ln) => parseCsvLinha(ln, sep));
+  } else {
+    if (typeof XLSX === "undefined") {
+      throw new Error("Biblioteca XLSX não carregada para ler planilha.");
+    }
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: "array" });
+
+    // Busca aba informada (case-insensitive) ou escolhe a primeira aba com dados
+    let sheetName = wb.SheetNames[0];
+    if (nomeAba) {
+      const alvoNorm = normalizarCabecalho(nomeAba);
+      const encontrada = wb.SheetNames.find((n) => normalizarCabecalho(n) === alvoNorm || normalizarCabecalho(n).includes(alvoNorm));
+      if (encontrada) sheetName = encontrada;
+    } else {
+      for (const name of wb.SheetNames) {
+        const rowsTest = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "" });
+        if (rowsTest.filter((r) => r.some((c) => String(c).trim() !== "")).length >= 2) {
+          sheetName = name;
+          break;
+        }
+      }
+    }
+
+    const ws = wb.Sheets[sheetName];
+    matriz = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
   }
 
-  if (typeof XLSX === "undefined") {
-    throw new Error("Biblioteca XLSX não carregada para ler planilha.");
+  matriz = matriz.filter((row) => Array.isArray(row) && row.some((c) => String(c ?? "").trim() !== ""));
+  if (!matriz.length) return [];
+
+  const sinonimosCotacao = {
+    codigo: ["codigo", "cod", "caj", "tag", "ref", "referencia", "part number", "sku"],
+    descricao: [
+      "descricao",
+      "material",
+      "produto",
+      "item",
+      "especificacao",
+      "nome",
+      "discriminacao",
+      "objeto",
+      "servico",
+      "equipamento",
+      "denominacao"
+    ],
+    quantidade: ["quantidade", "qtd", "qtde", "quant", "qde", "volume"],
+    unidade: ["unidade", "un", "und", "unid", "u m", "um", "medida"],
+    valor_unitario: [
+      "valor unitario",
+      "preco unitario",
+      "vl unitario",
+      "vl unit",
+      "v unit",
+      "p unit",
+      "unitario",
+      "preco",
+      "valor",
+      "custo unitario",
+      "vlr unit"
+    ],
+    valor_total: [
+      "valor total",
+      "preco total",
+      "vl total",
+      "v total",
+      "total",
+      "subtotal",
+      "sub total",
+      "vlr total",
+      "montante"
+    ],
+    prazo_entrega: ["prazo", "entrega", "prazo entrega", "lead time"],
+    fabricante: ["fabricante", "marca", "fab"]
+  };
+
+  const todasKeywords = Object.values(sinonimosCotacao).flat();
+  const headerIdx = encontrarLinhaCabecalho(matriz, todasKeywords);
+  const headerRow = matriz[headerIdx] || [];
+  const cols = mapearColunas(headerRow, sinonimosCotacao);
+
+  // Verifica se realmente encontrou um cabeçalho válido; caso contrário, inicia da linha 0
+  const temCabecalhoValido = cols.descricao !== -1 || cols.valor_unitario !== -1 || cols.valor_total !== -1;
+  const startRow = temCabecalhoValido ? headerIdx + 1 : 0;
+
+  const itens = [];
+  for (let i = startRow; i < matriz.length; i++) {
+    const row = matriz[i];
+    if (!row || !row.length) continue;
+
+    const linhaTexto = row.map((c) => String(c ?? "").trim()).join(" ").toLowerCase();
+    if (/^(total|subtotal|sub-total|valor total|observa|condic|frete|imposto)/i.test(linhaTexto.trim())) {
+      continue;
+    }
+
+    let descricao = cols.descricao !== -1 ? String(row[cols.descricao] ?? "").trim() : "";
+    const codigo = cols.codigo !== -1 ? String(row[cols.codigo] ?? "").trim() : "";
+
+    // Fallback inteligente se a coluna de descrição não foi detectada pelo nome
+    if (!descricao) {
+      const textosCandidatos = row
+        .map((c) => String(c ?? "").trim())
+        .filter((s) => s.length >= 3 && !/^[\d.,R$\s%-]+$/.test(s) && !/^(un|und|pc|pç|m|kg|cx|cj|jg)$/i.test(s));
+      if (textosCandidatos.length) {
+        descricao = textosCandidatos.reduce((a, b) => (b.length > a.length ? b : a), "");
+      }
+    }
+
+    if (!descricao || descricao.length < 2) continue;
+
+    let quantidade = cols.quantidade !== -1 ? parseNumberBR(row[cols.quantidade]) : 0;
+    let unidade = cols.unidade !== -1 ? String(row[cols.unidade] ?? "").trim() : "";
+    let valor_unitario = cols.valor_unitario !== -1 ? parseNumberBR(row[cols.valor_unitario]) : 0;
+    let valor_total = cols.valor_total !== -1 ? parseNumberBR(row[cols.valor_total]) : 0;
+    const prazo_entrega = cols.prazo_entrega !== -1 ? String(row[cols.prazo_entrega] ?? "").trim() || null : null;
+    const fabricante = cols.fabricante !== -1 ? String(row[cols.fabricante] ?? "").trim() || null : null;
+
+    // Fallback para números quando colunas de preço/qtd não tinham cabeçalho padrão
+    if (valor_unitario <= 0 && valor_total <= 0) {
+      const nums = row
+        .map((c, idx) => (idx === cols.codigo ? 0 : parseNumberBR(c)))
+        .filter((n) => n > 0);
+
+      if (nums.length >= 3) {
+        // Ex: [qtd, unit, total]
+        if (quantidade <= 0) quantidade = nums[0];
+        valor_unitario = nums[nums.length - 2];
+        valor_total = nums[nums.length - 1];
+      } else if (nums.length === 2) {
+        if (quantidade > 0) {
+          valor_unitario = nums[0];
+          valor_total = nums[1];
+        } else {
+          quantidade = nums[0];
+          valor_unitario = nums[1];
+        }
+      } else if (nums.length === 1) {
+        valor_unitario = nums[0];
+      }
+    }
+
+    if (quantidade <= 0) quantidade = 1;
+    if (!unidade) {
+      const unCand = row
+        .map((c) => String(c ?? "").trim())
+        .find((s) => /^(un|und|unid|pc|pç|m|mt|mts|kg|l|lt|cx|cj|jg|rl|tb|br|par)$/i.test(s));
+      unidade = unCand ? unCand.toUpperCase() : "UN";
+    }
+
+    if (valor_total <= 0 && valor_unitario > 0) {
+      valor_total = Number((quantidade * valor_unitario).toFixed(4));
+    } else if (valor_unitario <= 0 && valor_total > 0 && quantidade > 0) {
+      valor_unitario = Number((valor_total / quantidade).toFixed(4));
+    }
+
+    itens.push({
+      tag: codigo || null,
+      descricao,
+      quantidade,
+      unidade,
+      valor_unitario,
+      preco_unitario: valor_unitario,
+      valor_total,
+      prazo_entrega,
+      fabricante
+    });
   }
-  const buffer = await file.arrayBuffer();
-  const wb = XLSX.read(buffer, { type: "array" });
-  const sheetName = nomeAba && wb.SheetNames.includes(nomeAba) ? nomeAba : wb.SheetNames[0];
-  const ws = wb.Sheets[sheetName];
-  const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
-  return rows
-    .map((r) => {
-      const descricao = String(
-        r.descricao || r.Descrição || r.DESCRICAO || r.material || r.Material || r.item || r.Item || r.nome || ""
-      ).trim();
-      const quantidade = parseNumberBR(r.quantidade || r.Quantidade || r.qtd || r.QTD || 1) || 1;
-      const unidade = String(r.unidade || r.Unidade || r.UN || r.un || "UN").trim() || "UN";
-      const valor_unitario = parseNumberBR(
-        r.valor_unitario || r.preco_unitario || r.Preço || r.Preco || r.valor_unit || r.unitario || 0
-      );
-      const valor_total =
-        parseNumberBR(r.valor_total || r.total || r.Total || r.subtotal || 0) ||
-        Number((quantidade * valor_unitario).toFixed(4));
-      return { descricao, quantidade, unidade, valor_unitario, preco_unitario: valor_unitario, valor_total };
-    })
-    .filter((x) => x.descricao);
+
+  return itens;
 }
 
+/**
+ * Leitura inteligente da Base de Itens (.xlsx, .xls, .csv):
+ * - Funciona com qualquer nome de aba ou cabeçalho em qualquer linha superior
+ * - Aceita planilhas simples com apenas uma coluna de descrição/material
+ */
 async function lerXlsxBaseItens(file, nomeAba) {
-  if (typeof XLSX === "undefined") {
-    throw new Error("Biblioteca XLSX não carregada na página.");
-  }
-  const buffer = await file.arrayBuffer();
-  const wb = XLSX.read(buffer, { type: "array" });
-  const sheetName =
-    nomeAba && wb.SheetNames.includes(nomeAba)
-      ? nomeAba
-      : wb.SheetNames.find((n) => n.toLowerCase().includes("base")) || wb.SheetNames[0];
+  const lower = file.name.toLowerCase();
+  let matriz = [];
 
-  const ws = wb.Sheets[sheetName];
-  const rows = XLSX.utils.sheet_to_json(ws, { defval: "" });
-  return rows
-    .map((r) => {
-      const codigo = String(r.codigo || r.Código || r.CODIGO || r.cod || r.CAJ || "").trim();
-      const nome = String(
-        r.nome || r.descricao || r.Descrição || r.DESCRICAO || r.material || r.Material || r.item || ""
-      ).trim();
-      const unidade = String(r.unidade || r.Unidade || r.UN || r.unid || "UN").trim() || "UN";
-      const especificacao = String(
-        r.especificacao || r.Especificação || r.Especificacao || r.specs || r.observacoes || ""
-      ).trim();
-      const grupo_tecnico = String(r.grupo_tecnico || r.categoria || r.Categoria || r.grupo || "").trim();
-      return { codigo, nome, descricao: nome, unidade, especificacao, grupo_tecnico };
-    })
-    .filter((x) => x.nome);
+  if (lower.endsWith(".csv") || lower.endsWith(".txt")) {
+    const txt = await file.text();
+    const linhas = txt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!linhas.length) return [];
+    const sep = linhas[0].includes(";") ? ";" : linhas[0].includes("\t") ? "\t" : ",";
+    matriz = linhas.map((ln) => parseCsvLinha(ln, sep));
+  } else {
+    if (typeof XLSX === "undefined") {
+      throw new Error("Biblioteca XLSX não carregada na página.");
+    }
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: "array" });
+
+    let sheetName = wb.SheetNames[0];
+    if (nomeAba) {
+      const alvoNorm = normalizarCabecalho(nomeAba);
+      const encontrada = wb.SheetNames.find(
+        (n) => normalizarCabecalho(n) === alvoNorm || normalizarCabecalho(n).includes(alvoNorm)
+      );
+      if (encontrada) {
+        sheetName = encontrada;
+      } else {
+        const baseFallback = wb.SheetNames.find((n) => normalizarCabecalho(n).includes("base"));
+        if (baseFallback) sheetName = baseFallback;
+      }
+    }
+
+    const ws = wb.Sheets[sheetName];
+    matriz = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
+  }
+
+  matriz = matriz.filter((row) => Array.isArray(row) && row.some((c) => String(c ?? "").trim() !== ""));
+  if (!matriz.length) return [];
+
+  const sinonimosBase = {
+    codigo: ["codigo", "cod", "caj", "id", "sku", "ref", "referencia", "item"],
+    nome: [
+      "nome",
+      "descricao",
+      "material",
+      "produto",
+      "especificacao",
+      "discriminacao",
+      "denominacao",
+      "objeto",
+      "titulo"
+    ],
+    unidade: ["unidade", "un", "und", "unid", "u m", "um", "medida"],
+    especificacao: [
+      "especificacao",
+      "especificacao tecnica",
+      "detalhes",
+      "observacoes",
+      "obs",
+      "complemento",
+      "norma",
+      "caracteristicas"
+    ],
+    grupo_tecnico: ["grupo tecnico", "grupo", "categoria", "familia", "classe", "tipo", "subcategoria"],
+    dn: ["dn", "diametro", "bitola"],
+    pn: ["pn", "pressao", "classe pressao"],
+    fabricante: ["fabricante", "marca"]
+  };
+
+  const todasKeywords = Object.values(sinonimosBase).flat();
+  const headerIdx = encontrarLinhaCabecalho(matriz, todasKeywords);
+  const headerRow = matriz[headerIdx] || [];
+  const cols = mapearColunas(headerRow, sinonimosBase);
+
+  const temCabecalhoValido = cols.nome !== -1 || cols.codigo !== -1;
+  const startRow = temCabecalhoValido ? headerIdx + 1 : 0;
+
+  const itens = [];
+  for (let i = startRow; i < matriz.length; i++) {
+    const row = matriz[i];
+    if (!row || !row.length) continue;
+
+    let codigo = cols.codigo !== -1 ? String(row[cols.codigo] ?? "").trim() : "";
+    let nome = cols.nome !== -1 ? String(row[cols.nome] ?? "").trim() : "";
+
+    // Se a planilha tiver apenas colunas sem cabeçalho conhecido, pega a coluna de texto mais longa como nome
+    if (!nome) {
+      const textos = row
+        .map((c, idx) => ({ val: String(c ?? "").trim(), idx }))
+        .filter((x) => x.idx !== cols.codigo && x.val.length >= 2 && !/^[\d.,\s-]+$/.test(x.val));
+      if (textos.length) {
+        nome = textos.reduce((a, b) => (b.val.length > a.val.length ? b : a)).val;
+      }
+    }
+
+    if (!nome) continue;
+
+    const unidade =
+      (cols.unidade !== -1 ? String(row[cols.unidade] ?? "").trim() : "") || "UN";
+    const especificacao =
+      cols.especificacao !== -1 && cols.especificacao !== cols.nome
+        ? String(row[cols.especificacao] ?? "").trim()
+        : "";
+    const grupo_tecnico =
+      cols.grupo_tecnico !== -1 ? String(row[cols.grupo_tecnico] ?? "").trim() : "";
+    const dn = cols.dn !== -1 ? String(row[cols.dn] ?? "").trim() : "";
+    const pn = cols.pn !== -1 ? String(row[cols.pn] ?? "").trim() : "";
+    const fabricante = cols.fabricante !== -1 ? String(row[cols.fabricante] ?? "").trim() : "";
+
+    itens.push({
+      codigo,
+      nome,
+      descricao: nome,
+      unidade,
+      especificacao,
+      grupo_tecnico,
+      dn,
+      pn,
+      fabricante
+    });
+  }
+
+  return itens;
 }
 
 function recalcularTotalPreviewPdf() {
@@ -1382,18 +1722,18 @@ function bindAcoes() {
     e.preventDefault();
     const file = $("#arq-base-itens")?.files?.[0];
     if (!file) {
-      setFeedback("#import-base-feedback", "Selecione um arquivo .xlsx antes de importar.", "error");
+      setFeedback("#import-base-feedback", "Selecione um arquivo .xlsx ou .csv antes de importar.", "error");
       return;
     }
 
-    const nomeAba = ($("#nome-aba-base")?.value || "Base de itens").trim();
+    const nomeAba = ($("#nome-aba-base")?.value || "").trim();
     const atualizarExistentes = Boolean($("#sobrescrever-base")?.checked);
 
     try {
       setFeedback("#import-base-feedback", "A ler planilha e enviar itens...", "info", true);
       const itens = await lerXlsxBaseItens(file, nomeAba);
       if (!itens.length) {
-        setFeedback("#import-base-feedback", `Nenhum item válido encontrado na aba "${escapeHtml(nomeAba)}".`, "error");
+        setFeedback("#import-base-feedback", "Nenhum item válido encontrado na planilha.", "error");
         return;
       }
 
