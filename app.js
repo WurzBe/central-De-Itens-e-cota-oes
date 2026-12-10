@@ -385,8 +385,10 @@ function renderCatalogo() {
   const inicio = (state.paginaAtual - 1) * state.itensPorPagina;
   const paginaItens = filtrados.slice(inicio, inicio + state.itensPorPagina);
 
-  if ($("#catalogo-contador")) {
-    $("#catalogo-contador").textContent = `Exibindo ${paginaItens.length} de ${filtrados.length} material(is)`;
+  const contadorEl =
+    $("#catalogo-contador") || $("#contador-catalogo") || $("#total-materiais-catalogo");
+  if (contadorEl) {
+    contadorEl.textContent = `Exibindo ${paginaItens.length} de ${filtrados.length} material(is)`;
   }
   if ($("#pag-info")) {
     $("#pag-info").textContent = `Página ${state.paginaAtual} de ${totalPaginas}`;
@@ -394,13 +396,24 @@ function renderCatalogo() {
   if ($("#btn-pag-ant")) $("#btn-pag-ant").disabled = state.paginaAtual <= 1;
   if ($("#btn-pag-prox")) $("#btn-pag-prox").disabled = state.paginaAtual >= totalPaginas;
 
-  const gridEl = $("#catalogo-grid");
-  const tabelaWrap = $("#catalogo-tabela-wrap");
-  const tbodyEl = $("#tbody-catalogo");
+  const gridEl =
+    $("#catalogo-grid") || $("#grid-catalogo") || $("#lista-materiais-grid") || $("#catalogo-cards");
+  const tabelaWrap =
+    $("#catalogo-tabela-wrap") || $("#tabela-catalogo-wrap") || $("#catalogo-tabela");
+  const tbodyEl =
+    $("#tbody-catalogo") || $("#corpo-tabela-catalogo") || $("#catalogo-tbody");
+
+  const mostrarElemento = (el, exibir) => {
+    if (!el) return;
+    el.classList.toggle("hidden", !exibir);
+    if (exibir && el.style.display === "none") {
+      el.style.display = "";
+    }
+  };
 
   if (state.modoVisualizacao === "tabela") {
-    gridEl?.classList.add("hidden");
-    tabelaWrap?.classList.remove("hidden");
+    mostrarElemento(gridEl, false);
+    mostrarElemento(tabelaWrap, true);
     if (tbodyEl) {
       if (!paginaItens.length) {
         tbodyEl.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum material encontrado com os filtros atuais.</td></tr>`;
@@ -436,8 +449,8 @@ function renderCatalogo() {
       }
     }
   } else {
-    tabelaWrap?.classList.add("hidden");
-    gridEl?.classList.remove("hidden");
+    mostrarElemento(tabelaWrap, false);
+    mostrarElemento(gridEl, true);
     if (gridEl) {
       if (!paginaItens.length) {
         gridEl.innerHTML = `<div class="card muted-text">Nenhum material encontrado com os filtros selecionados.</div>`;
@@ -477,6 +490,8 @@ function renderCatalogo() {
           })
           .join("");
       }
+    } else {
+      console.warn("[Central] Nenhum container de grid encontrado para renderizar o catálogo (184 materiais carregados).");
     }
   }
 }
@@ -1222,26 +1237,48 @@ function garantirPainelBackup() {
 // ============================================================================
 function ativarViewPrincipal(viewName) {
   if (!viewName) return;
-  const limpo = String(viewName).replace(/^#/, "").replace(/^view-/, "");
+  const limpo = String(viewName).replace(/^#/, "").replace(/^view-/, "").replace(/^secao-/, "");
   console.log("[Central] Alternando para view:", limpo);
 
-  $$(".nav-item").forEach((b) => {
+  $$(".nav-item, [data-view], [data-target]").forEach((b) => {
     const bView = String(b.getAttribute("data-view") || b.getAttribute("data-target") || "")
       .replace(/^#/, "")
-      .replace(/^view-/, "");
-    b.classList.toggle("active", bView === limpo);
+      .replace(/^view-/, "")
+      .replace(/^secao-/, "");
+    if (bView) {
+      b.classList.toggle("active", bView === limpo);
+    }
   });
 
-  $$(".view-section").forEach((sec) => sec.classList.add("hidden"));
-  const target = $(`#view-${limpo}`) || $(`#${limpo}`) || $("#view-placeholder");
+  const secoes = $$(".view-section, .page-section, .tab-content, .secao-view, [id^='view-'], [id^='secao-']");
+  const target =
+    $(`#view-${limpo}`) ||
+    $(`#secao-${limpo}`) ||
+    $(`#${limpo}`) ||
+    $(`[data-section="${limpo}"]`) ||
+    $("#view-placeholder");
+
+  if (secoes.length) {
+    secoes.forEach((sec) => {
+      if (sec === target) return;
+      if (target && target.contains(sec)) return;
+      sec.classList.add("hidden");
+      sec.classList.remove("active");
+    });
+  }
+
   if (target) {
     target.classList.remove("hidden");
+    target.classList.add("active");
+    if (target.style.display === "none") {
+      target.style.display = "";
+    }
   } else {
     console.warn("[Central] Nenhuma view encontrada para:", limpo);
   }
 
-  if (!$(`#view-${limpo}`) && !$(`#${limpo}`) && $("#placeholder-titulo")) {
-    const activeBtn = $(`.nav-item[data-view="${limpo}"], .nav-item[data-view="view-${limpo}"]`);
+  if (target && target.id === "view-placeholder" && $("#placeholder-titulo")) {
+    const activeBtn = $(`.nav-item[data-view="${limpo}"], .nav-item[data-view="view-${limpo}"], [data-view="${limpo}"]`);
     $("#placeholder-titulo").textContent = activeBtn ? activeBtn.textContent.trim() : limpo;
     garantirPainelBackup();
   }
