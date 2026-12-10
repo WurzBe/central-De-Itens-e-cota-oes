@@ -1755,9 +1755,9 @@ async def importar_base_itens(
     for idx_r, row in enumerate(linhas[:15]):
         row_low = [str(c or "").strip().lower() for c in row]
         for idx_c, cell in enumerate(row_low):
-            if col_cod == -1 and any(k in cell for k in ("código", "codigo", "caj", "cod")):
+            if col_cod == -1 and any(k in cell for k in ("código", "codigo", "caj", "cod", "cód", "item", "sku", "ref")):
                 col_cod = idx_c
-            elif col_desc == -1 and any(k in cell for k in ("descri", "material", "nome", "item")):
+            elif col_desc == -1 and any(k in cell for k in ("descri", "material", "nome", "produto")):
                 col_desc = idx_c
             elif col_un == -1 and cell in ("un", "und", "unid", "unidade"):
                 col_un = idx_c
@@ -1774,6 +1774,8 @@ async def importar_base_itens(
 
         if col_desc != -1:
             header_idx = idx_r
+            if col_cod == -1 and col_desc > 0:
+                col_cod = 0
             break
 
     if col_desc == -1:
@@ -1818,7 +1820,11 @@ async def importar_base_itens(
             if not desc or desc.lower() in ("descrição", "descricao", "total"):
                 continue
 
-            cod = str(row[col_cod] or "").strip() if (col_cod >= 0 and col_cod < len(row)) else ""
+            raw_cod = row[col_cod] if (col_cod >= 0 and col_cod < len(row)) else ""
+            if isinstance(raw_cod, float) and raw_cod.is_integer():
+                cod = str(int(raw_cod))
+            else:
+                cod = re.sub(r"\.0$", "", str(raw_cod or "").strip())
             un = str(row[col_un] or "UN").strip() if (col_un >= 0 and col_un < len(row)) else "UN"
             cat = str(row[col_cat] or "").strip() if (col_cat >= 0 and col_cat < len(row)) else ""
             aplic = str(row[col_aplic] or "").strip() if (col_aplic >= 0 and col_aplic < len(row)) else ""

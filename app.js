@@ -912,15 +912,17 @@ function lerPlanilhaCotacaoLocal(file, abaNome, cabecalhoPadrao) {
         const itens = rows.map((r) => {
           const keys = Object.keys(r);
           const getVal = (regex) => {
-            const k = keys.find(key => regex.test(key.toLowerCase()));
+            const k = keys.find(key => regex.test(key.trim().toLowerCase()));
             return k ? r[k] : "";
           };
-          const desc = String(getVal(/descri|material|produto|item|nome/) || "").trim();
+          const desc = String(getVal(/descri|material|produto|nome/) || "").trim();
           const qtd = Number(String(getVal(/qtd|qtde|quant/) || "1").replace(",", ".")) || 1;
           const un = String(getVal(/^un|und|unid/) || "UN").trim() || "UN";
           const vUnit = Number(String(getVal(/unit|preco|preço|vlr/) || "0").replace(/[^\d,.-]/g, "").replace(",", ".")) || 0;
           const vTotRaw = Number(String(getVal(/total/) || "0").replace(/[^\d,.-]/g, "").replace(",", ".")) || 0;
           const vTot = vTotRaw > 0 ? vTotRaw : round2(qtd * vUnit);
+          const rawCod = getVal(/c[oó]d|caj|tag|sku|ref|item/);
+          const codLimpo = String(rawCod ?? "").trim().replace(/\.0$/, "");
           return {
             descricao: desc,
             quantidade: qtd,
@@ -929,7 +931,7 @@ function lerPlanilhaCotacaoLocal(file, abaNome, cabecalhoPadrao) {
             valor_total: vTot,
             prazo_entrega: String(getVal(/prazo|entr/) || "").trim(),
             fabricante: String(getVal(/fab|marca/) || "").trim(),
-            tag: String(getVal(/cod|código|tag/) || "").trim(),
+            tag: codLimpo,
             alerta: !desc || (vUnit <= 0 && vTot <= 0)
           };
         }).filter(it => it.descricao);
