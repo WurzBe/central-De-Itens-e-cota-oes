@@ -30,7 +30,12 @@ const state = {
     itensPorMaterialId: new Map(),
     resumoPrecoPorMaterialId: new Map(),
     textoBuscaMateriais: new Map()
-  }
+  },
+  cacheFiltro: {
+    chave: "",
+    lista: []
+  },
+  renderToken: 0
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -55,10 +60,12 @@ function normalizarTextoBusca(str) {
     .trim();
 }
 
-function formatBRL(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num)) return "R$ 0,00";
-  return num.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+function normalizarSemAcentosRapido(str) {
+  if (!str) return "";
+  return String(str)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
 }
 
 function formatNum(val) {
@@ -252,6 +259,8 @@ function reconstruirIndices() {
   state.indices.itensPorMaterialId.clear();
   state.indices.resumoPrecoPorMaterialId.clear();
   state.indices.textoBuscaMateriais.clear();
+  state.cacheFiltro.chave = "";
+  state.cacheFiltro.lista = [];
 
   for (const m of state.materiais) {
     if (m?.id !== undefined && m?.id !== null) {
@@ -259,9 +268,9 @@ function reconstruirIndices() {
       state.indices.materiaisPorId.set(mId, m);
       state.indices.textoBuscaMateriais.set(
         mId,
-        normalizarTextoBusca(
+        normalizarSemAcentosRapido(
           `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.especificacao || ""} ${m.fabricante || ""} ${m.modelo || ""} ${m.dn || ""} ${m.pn || ""} ${m.aplicacao || ""}`
-        )
+        ).trim()
       );
     }
   }
@@ -482,12 +491,17 @@ async function carregarTudo({ forcarRede = false } = {}) {
 }
 
 function getMateriaisFiltrados() {
-  const busca = normalizarTextoBusca($("#busca-catalogo")?.value || "");
+  const busca = normalizarSemAcentosRapido($("#busca-catalogo")?.value || "").trim();
   const cat = ($("#filtro-cat")?.value || "").trim().toLowerCase();
   const aplic = ($("#filtro-aplicacao")?.value || "").trim().toLowerCase();
   const status = ($("#filtro-status")?.value || "").trim().toLowerCase();
   const apenasCotados = Boolean($("#filtro-so-cotados")?.checked);
   const ordem = ($("#filtro-ordem")?.value || $("#ordem-catalogo")?.value || "codigo_asc").trim();
+
+  const chaveAtual = `${state.materiais.length}|${busca}|${cat}|${aplic}|${status}|${apenasCotados}|${ordem}`;
+  if (state.cacheFiltro.chave === chaveAtual) {
+    return state.cacheFiltro.lista;
+  }
 
   const filtrados = [];
 
@@ -508,7 +522,7 @@ function getMateriaisFiltrados() {
     if (busca) {
       const blob =
         state.indices.textoBuscaMateriais.get(Number(m.id)) ||
-        normalizarTextoBusca(
+        normalizarSemAcentosRapido(
           `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${m.especificacao || ""} ${m.fabricante || ""} ${m.modelo || ""} ${m.dn || ""} ${m.pn || ""} ${m.aplicacao || ""}`
         );
       if (!blob.includes(busca)) continue;
@@ -537,10 +551,124 @@ function getMateriaisFiltrados() {
     });
   });
 
+  state.cacheFiltro.chave = chaveAtual;
+  state.cacheFiltro.lista = filtrados;
   return filtrados;
 }
 
+function montarCardMaterialHtml(m) {
+  const preco = resumoPrecoMaterial(m.id);
+  const apps = detectarAplicacaoMaterial(m);
+  const specs = [
+    m.dn ? `DN ${m.dn}` : "",
+    m.pn ? `PN ${m.pn}` : "",
+    m.fabricante ? m.fabricante : ""
+  ]
+    .filter(Boolean)
+    .join(" • ");
+
+  const sel = state.materialSelecionado && Number(state.materialSelecionado.id) === Number(m.id);
+
+  return `
+    <article onclick="abrirDetalheMaterial(${m.id})"
+      class="group cursor-pointer rounded-2xl border p-4 transition flex flex-col justify-between gap-3 ${
+        sel
+          ? "border-amber-400 bg-slate-900 shadow-lg shadow-amber-500/10"
+          : "border-slate-800 bg-slate-900/75 hover:border-slate-700 hover:bg-slate-900"
+      }">
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="rounded-lg bg-slate-800 px-2.5 py-1 font-mono text-xs font-semibold text-amber-400">
+            ${escapeHtml(m.codigo || "SEM CÓDIGO")}
+          </span>
+          <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+            normalizarSemAcentosRapido(m.status || "").includes("valid")
+              ? "bg-emerald-500/15 text-emerald-300"
+              : "bg-amber-500/15 text-amber-300"
+          }">
+            ${escapeHtml(m.status || "Em revisão")}
+          </span>
+        </div>
+
+        <h3 class="text-sm font-semibold leading-snug text-slate-100 group-hover:text-amber-300 transition">
+          ${escapeHtml(m.nome || m.descricao || "Material sem descrição")}
+        </h3>
+
+        ${
+          specs
+            ? `<p class="text-xs text-slate-400 truncate">${escapeHtml(specs)}</p>`
+            : `<p class="text-xs text-slate-500">${escapeHtml(
+                labelGrupoTecnico(m.categoria || m.grupo_tecnico)
+              )}</p>`
+        }
+
+        ${
+          apps.length
+            ? `<div class="flex flex-wrap gap-1 pt-0.5">${apps
+                .map(
+                  (a) =>
+                    `<span class="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">${escapeHtml(
+                      a
+                    )}</span>`
+                )
+                .join("")}</div>`
+            : ""
+        }
+      </div>
+
+      <div class="border-t border-slate-800/80 pt-3 flex items-end justify-between gap-2">
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-slate-500">Menor Preço (${escapeHtml(
+            m.unidade || "UN"
+          )})</div>
+          <div class="text-base font-bold ${
+            preco.menorPreco !== null ? "text-emerald-400" : "text-slate-500"
+          }">
+            ${preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Não cotado"}
+          </div>
+        </div>
+        <div class="text-right">
+          <div class="text-[11px] text-slate-400 max-w-[140px] truncate" title="${escapeHtml(
+            preco.melhorFornecedor
+          )}">${escapeHtml(preco.melhorFornecedor)}</div>
+          <div class="text-[11px] text-slate-500">${preco.qtdCots} cotação(ões)</div>
+        </div>
+      </div>
+    </article>`;
+}
+
+function montarLinhaTabelaMaterialHtml(m) {
+  const preco = resumoPrecoMaterial(m.id);
+  const sel = state.materialSelecionado && Number(state.materialSelecionado.id) === Number(m.id);
+  return `
+    <tr onclick="abrirDetalheMaterial(${m.id})"
+        class="cursor-pointer border-b border-slate-800/80 transition hover:bg-slate-800/60 ${
+          sel ? "bg-amber-500/10" : ""
+        }">
+      <td class="px-3 py-2.5 font-mono text-xs text-amber-400">${escapeHtml(m.codigo || "—")}</td>
+      <td class="px-3 py-2.5 text-sm font-medium text-slate-100">${escapeHtml(
+        m.nome || m.descricao || "Sem nome"
+      )}</td>
+      <td class="px-3 py-2.5 text-xs text-slate-300">${escapeHtml(
+        labelGrupoTecnico(m.categoria || m.grupo_tecnico)
+      )}</td>
+      <td class="px-3 py-2.5 text-xs text-slate-400">${escapeHtml(m.unidade || "UN")}</td>
+      <td class="px-3 py-2.5 text-xs font-semibold text-emerald-400">${
+        preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
+      }</td>
+      <td class="px-3 py-2.5 text-xs text-slate-300">${escapeHtml(preco.melhorFornecedor)}</td>
+      <td class="px-3 py-2.5 text-xs">
+        <span class="rounded-full px-2 py-0.5 text-[11px] ${
+          normalizarSemAcentosRapido(m.status || "").includes("valid")
+            ? "bg-emerald-500/15 text-emerald-300"
+            : "bg-amber-500/15 text-amber-300"
+        }">${escapeHtml(m.status || "Em revisão")}</span>
+      </td>
+    </tr>`;
+}
+
 function renderCatalogo() {
+  const token = ++state.renderToken;
   const lista = getMateriaisFiltrados();
   const total = lista.length;
   const totalPaginas = Math.max(1, Math.ceil(total / state.itensPorPagina));
@@ -582,130 +710,42 @@ function renderCatalogo() {
     return;
   }
 
-  if (state.modoVisualizacao === "tabela" && tableWrapEl && tbodyEl) {
+  const emTabela = state.modoVisualizacao === "tabela" && tableWrapEl && tbodyEl;
+  const alvoContainer = emTabela ? tbodyEl : gridEl;
+  if (!alvoContainer) return;
+
+  if (emTabela) {
     if (gridEl) gridEl.classList.add("hidden");
     tableWrapEl.classList.remove("hidden");
-
-    tbodyEl.innerHTML = paginaItens
-      .map((m) => {
-        const preco = resumoPrecoMaterial(m.id);
-        const sel = state.materialSelecionado && Number(state.materialSelecionado.id) === Number(m.id);
-        return `
-          <tr onclick="abrirDetalheMaterial(${m.id})"
-              class="cursor-pointer border-b border-slate-800/80 transition hover:bg-slate-800/60 ${
-                sel ? "bg-amber-500/10" : ""
-              }">
-            <td class="px-3 py-2.5 font-mono text-xs text-amber-400">${escapeHtml(m.codigo || "—")}</td>
-            <td class="px-3 py-2.5 text-sm font-medium text-slate-100">${escapeHtml(
-              m.nome || m.descricao || "Sem nome"
-            )}</td>
-            <td class="px-3 py-2.5 text-xs text-slate-300">${escapeHtml(
-              labelGrupoTecnico(m.categoria || m.grupo_tecnico)
-            )}</td>
-            <td class="px-3 py-2.5 text-xs text-slate-400">${escapeHtml(m.unidade || "UN")}</td>
-            <td class="px-3 py-2.5 text-xs font-semibold text-emerald-400">${
-              preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
-            }</td>
-            <td class="px-3 py-2.5 text-xs text-slate-300">${escapeHtml(preco.melhorFornecedor)}</td>
-            <td class="px-3 py-2.5 text-xs">
-              <span class="rounded-full px-2 py-0.5 text-[11px] ${
-                normalizarTextoBusca(m.status || "").includes("valid")
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-amber-500/15 text-amber-300"
-              }">${escapeHtml(m.status || "Em revisão")}</span>
-            </td>
-          </tr>`;
-      })
-      .join("");
-    return;
+  } else {
+    if (tableWrapEl) tableWrapEl.classList.add("hidden");
+    if (gridEl) gridEl.classList.remove("hidden");
   }
 
-  if (tableWrapEl) tableWrapEl.classList.add("hidden");
-  if (gridEl) {
-    gridEl.classList.remove("hidden");
-    gridEl.innerHTML = paginaItens
-      .map((m) => {
-        const preco = resumoPrecoMaterial(m.id);
-        const apps = detectarAplicacaoMaterial(m);
-        const specs = [
-          m.dn ? `DN ${m.dn}` : "",
-          m.pn ? `PN ${m.pn}` : "",
-          m.fabricante ? m.fabricante : ""
-        ]
-          .filter(Boolean)
-          .join(" • ");
+  const tamanhoLote = 25;
+  const primeiroLote = paginaItens.slice(0, tamanhoLote);
+  alvoContainer.innerHTML = primeiroLote
+    .map((m) => (emTabela ? montarLinhaTabelaMaterialHtml(m) : montarCardMaterialHtml(m)))
+    .join("");
 
-        const sel = state.materialSelecionado && Number(state.materialSelecionado.id) === Number(m.id);
+  if (paginaItens.length <= tamanhoLote) return;
 
-        return `
-          <article onclick="abrirDetalheMaterial(${m.id})"
-            class="group cursor-pointer rounded-2xl border p-4 transition flex flex-col justify-between gap-3 ${
-              sel
-                ? "border-amber-400 bg-slate-900 shadow-lg shadow-amber-500/10"
-                : "border-slate-800 bg-slate-900/75 hover:border-slate-700 hover:bg-slate-900"
-            }">
-            <div class="space-y-2">
-              <div class="flex items-center justify-between gap-2">
-                <span class="rounded-lg bg-slate-800 px-2.5 py-1 font-mono text-xs font-semibold text-amber-400">
-                  ${escapeHtml(m.codigo || "SEM CÓDIGO")}
-                </span>
-                <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                  normalizarTextoBusca(m.status || "").includes("valid")
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }">
-                  ${escapeHtml(m.status || "Em revisão")}
-                </span>
-              </div>
-
-              <h3 class="text-sm font-semibold leading-snug text-slate-100 group-hover:text-amber-300 transition">
-                ${escapeHtml(m.nome || m.descricao || "Material sem descrição")}
-              </h3>
-
-              ${
-                specs
-                  ? `<p class="text-xs text-slate-400 truncate">${escapeHtml(specs)}</p>`
-                  : `<p class="text-xs text-slate-500">${escapeHtml(
-                      labelGrupoTecnico(m.categoria || m.grupo_tecnico)
-                    )}</p>`
-              }
-
-              ${
-                apps.length
-                  ? `<div class="flex flex-wrap gap-1 pt-0.5">${apps
-                      .map(
-                        (a) =>
-                          `<span class="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">${escapeHtml(
-                            a
-                          )}</span>`
-                      )
-                      .join("")}</div>`
-                  : ""
-              }
-            </div>
-
-            <div class="border-t border-slate-800/80 pt-3 flex items-end justify-between gap-2">
-              <div>
-                <div class="text-[11px] uppercase tracking-wider text-slate-500">Menor Preço (${escapeHtml(
-                  m.unidade || "UN"
-                )})</div>
-                <div class="text-base font-bold ${
-                  preco.menorPreco !== null ? "text-emerald-400" : "text-slate-500"
-                }">
-                  ${preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Não cotado"}
-                </div>
-              </div>
-              <div class="text-right">
-                <div class="text-[11px] text-slate-400 max-w-[140px] truncate" title="${escapeHtml(
-                  preco.melhorFornecedor
-                )}">${escapeHtml(preco.melhorFornecedor)}</div>
-                <div class="text-[11px] text-slate-500">${preco.qtdCots} cotação(ões)</div>
-              </div>
-            </div>
-          </article>`;
-      })
+  let cursor = tamanhoLote;
+  const inserirProximoLote = () => {
+    if (token !== state.renderToken) return;
+    const pedaco = paginaItens.slice(cursor, cursor + tamanhoLote);
+    if (!pedaco.length) return;
+    const htmlLote = pedaco
+      .map((m) => (emTabela ? montarLinhaTabelaMaterialHtml(m) : montarCardMaterialHtml(m)))
       .join("");
-  }
+    alvoContainer.insertAdjacentHTML("beforeend", htmlLote);
+    cursor += tamanhoLote;
+    if (cursor < paginaItens.length) {
+      requestAnimationFrame(inserirProximoLote);
+    }
+  };
+
+  requestAnimationFrame(inserirProximoLote);
 }
 
 window.abrirDetalheMaterial = function (materialId) {
@@ -1351,7 +1391,7 @@ function ativarViewPrincipal(viewName) {
       (limpo === "catalogo" && /catalogo|pesquisa/.test(alvoLimpo)) ||
       (limpo === "cadastros" && /materiais|fornecedores|cadastros/.test(alvoLimpo)) ||
       (limpo === "cotacoes" && /cotacoes|precos|comparativo/.test(alvoLimpo)) ||
-      (limpo === "anexos" && /anexos|backup|importar/.test(alvoLimpo));
+      (limpo === "anexos" && /anexos|backup|importar|arquivos|ferramentas/.test(alvoLimpo));
 
     btn.classList.toggle("active", match);
     btn.classList.toggle("bg-slate-800", match);
@@ -1363,24 +1403,31 @@ function ativarViewPrincipal(viewName) {
   let secaoAtiva = null;
 
   for (const sec of secoes) {
-    const secId = (sec.id || "")
+    const secId = normalizarTextoBusca(
+      `${sec.id || ""} ${sec.getAttribute("data-view") || ""} ${sec.getAttribute("data-section") || ""}`
+    )
       .replace(/^view-/, "")
-      .replace(/^secao-/, "")
-      .toLowerCase();
+      .replace(/^secao-/, "");
+    const secTexto = normalizarTextoBusca(sec.textContent || "").slice(0, 240);
+
     const match =
       secId === limpo ||
-      (limpo === "catalogo" && /catalogo|pesquisa/.test(secId)) ||
-      (limpo === "cadastros" && /cadastros|materiais|fornecedores/.test(secId)) ||
-      (limpo === "cotacoes" && /cotacoes|precos/.test(secId)) ||
-      (limpo === "anexos" && /anexos|backup/.test(secId));
+      (limpo === "catalogo" && (/catalogo|pesquisa/.test(secId) || (secId === "inicio" && !/anexos|backup|cotacoes|cadastros/.test(secTexto)))) ||
+      (limpo === "cadastros" && (/cadastros|materiais|fornecedores/.test(secId) || /materiais & fornecedores/.test(secTexto))) ||
+      (limpo === "cotacoes" && (/cotacoes|precos|comparativo/.test(secId) || /cotacoes & precos/.test(secTexto))) ||
+      (limpo === "anexos" && (/anexos|backup|importar|arquivos|ferramentas/.test(secId) || /anexos & backup|backup|importar base/.test(secTexto)));
 
-    if (match) {
+    if (match && !encontrouSecao) {
       encontrouSecao = true;
       secaoAtiva = sec;
     }
-    sec.classList.toggle("hidden", !match);
+  }
+
+  for (const sec of secoes) {
+    const mostrar = sec === secaoAtiva;
+    sec.classList.toggle("hidden", !mostrar);
     if (sec.style) {
-      sec.style.display = match ? "" : "none";
+      sec.style.display = mostrar ? "" : "none";
     }
   }
 
