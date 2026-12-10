@@ -341,6 +341,190 @@ function atualizarContadoresDashboard() {
   setTxt(["#kpi-ax", "#resumo-vinculos", "#kpi-vinculos", "#stat-vinculos", "#kpi-c-vinc"], totalVinc);
 }
 
+// Em renderGestaoMateriais: conecta também ao #lista-gestao-mat do index.html
+function renderGestaoMateriais() {
+  const tbody = $("#tbody-gestao-materiais") || $("#tbody-materiais");
+  const listaCardsEl = $("#lista-gestao-mat");
+  if (!tbody && !listaCardsEl) return;
+
+  const busca = normalizarSemAcentosRapido(
+    $("#busca-gestao-materiais")?.value || $("#busca-gestao-mat")?.value || ""
+  ).trim();
+  const statusFiltro = ($("#filtro-status-gestao-mat")?.value || "").trim().toLowerCase();
+
+  const lista = state.materiais.filter((m) => {
+    if (statusFiltro && String(m.status || "Em revisão").toLowerCase() !== statusFiltro) {
+      return false;
+    }
+    if (!busca) return true;
+    const blob =
+      state.indices.textoBuscaMateriais.get(Number(m.id)) ||
+      normalizarSemAcentosRapido(
+        `${m.codigo || ""} ${m.nome || ""} ${m.descricao || ""} ${
+          m.categoria || ""
+        } ${m.fabricante || ""}`
+      );
+    return blob.includes(busca);
+  });
+
+  if (listaCardsEl) {
+    if (!lista.length) {
+      listaCardsEl.innerHTML = `<div class="empty-state">Nenhum material encontrado na gestão.</div>`;
+    } else {
+      listaCardsEl.innerHTML = lista
+        .slice(0, 150)
+        .map((m) => {
+          const preco = resumoPrecoMaterial(m.id);
+          return `
+            <div class="mat-card" onclick="editarMaterialForm(${m.id})">
+              <div class="mat-card-top">
+                <span><span class="code-tag">${escapeHtml(m.codigo || "SEM CÓD.")}</span> — ${escapeHtml(
+            m.nome || m.descricao || "—"
+          )}</span>
+                <span class="price-tag">${
+                  preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
+                }</span>
+              </div>
+              <div class="mat-card-meta">
+                ${escapeHtml(labelGrupoTecnico(m.categoria || m.grupo_tecnico))} • ${escapeHtml(
+            m.unidade || "UN"
+          )} • ${escapeHtml(m.status || "Em revisão")}
+              </div>
+            </div>`;
+        })
+        .join("");
+    }
+  }
+
+  if (!tbody) return;
+
+  if (!lista.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="p-6 text-center text-slate-400">Nenhum material encontrado na gestão.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = lista
+    .slice(0, 200)
+    .map((m) => {
+      const preco = resumoPrecoMaterial(m.id);
+      return `
+        <tr class="border-b border-slate-800/80 text-xs hover:bg-slate-800/40">
+          <td class="px-3 py-2 font-mono text-amber-400">${escapeHtml(m.codigo || "—")}</td>
+          <td class="px-3 py-2 font-medium text-slate-100">${escapeHtml(
+            m.nome || m.descricao || "—"
+          )}</td>
+          <td class="px-3 py-2 text-slate-300">${escapeHtml(
+            labelGrupoTecnico(m.categoria || m.grupo_tecnico)
+          )}</td>
+          <td class="px-3 py-2 text-slate-400">${escapeHtml(m.unidade || "UN")}</td>
+          <td class="px-3 py-2 font-semibold text-emerald-400">${
+            preco.menorPreco !== null ? formatBRL(preco.menorPreco) : "Sem cotação"
+          }</td>
+          <td class="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
+            <button type="button" onclick="editarMaterialForm(${m.id})"
+              class="rounded-lg bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700">Editar</button>
+            <button type="button" onclick="excluirMaterial(${m.id})"
+              class="rounded-lg bg-rose-500/15 px-2.5 py-1 text-rose-300 hover:bg-rose-500/25">Excluir</button>
+          </td>
+        </tr>`;
+    })
+    .join("");
+}
+
+window.editarMaterialForm = function (id) {
+  const m =
+    state.indices.materiaisPorId.get(Number(id)) ||
+    state.materiais.find((x) => Number(x.id) === Number(id));
+  if (!m) return;
+
+  const editContainer = $("#form-edicao-mat-container");
+  if (editContainer) {
+    editContainer.innerHTML = `
+      <h3>Editar Material #${escapeHtml(m.id)}</h3>
+      <form id="form-editar-material-inline" class="form-grid" data-edit-id="${escapeHtml(m.id)}">
+        <label>Descrição * <input type="text" name="descricao" value="${escapeHtml(
+          m.nome || m.descricao || ""
+        )}" required /></label>
+        <label>Código CAJ <input type="text" name="codigo" value="${escapeHtml(
+          m.codigo || ""
+        )}" /></label>
+        <label>Unidade <input type="text" name="unidade" value="${escapeHtml(
+          m.unidade || "UN"
+        )}" /></label>
+        <label>Status
+          <select name="status">
+            <option value="Em revisão" ${
+              (m.status || "Em revisão") === "Em revisão" ? "selected" : ""
+            }>Em revisão</option>
+            <option value="Validado" ${m.status === "Validado" ? "selected" : ""}>Validado</option>
+            <option value="Inativo" ${m.status === "Inativo" ? "selected" : ""}>Inativo</option>
+          </select>
+        </label>
+        <label class="span-2">Especificação / Observações
+          <textarea name="especificacao" rows="3">${escapeHtml(
+            m.especificacao || m.descricao_tecnica || ""
+          )}</textarea>
+        </label>
+        <button type="submit" class="btn-primary span-2">💾 Salvar alterações</button>
+      </form>
+      <div class="danger-zone">
+        <button type="button" class="btn-danger" onclick="excluirMaterial(${m.id})">🗑️ Excluir material</button>
+      </div>`;
+
+    $("#form-editar-material-inline")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.currentTarget);
+      const nomeEdit = String(fd.get("descricao") || "").trim();
+      if (!nomeEdit) {
+        showToast("Informe a descrição do material.", "warning");
+        return;
+      }
+      try {
+        await apiRequest(`/materiais/${m.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            codigo: String(fd.get("codigo") || "").trim() || null,
+            nome: nomeEdit,
+            descricao: nomeEdit,
+            unidade: String(fd.get("unidade") || "UN").trim() || "UN",
+            status: String(fd.get("status") || "Em revisão").trim(),
+            especificacao: String(fd.get("especificacao") || "").trim() || null
+          })
+        });
+        showToast("Material atualizado com sucesso.", "success");
+        await carregarTudo({ forcarRede: true });
+      } catch (err) {
+        showToast(`Erro ao atualizar material: ${err.message}`, "error");
+      }
+    });
+  }
+
+  if ($("#mat-edit-id")) $("#mat-edit-id").value = m.id;
+  if ($("#mat-codigo")) $("#mat-codigo").value = m.codigo || "";
+  if ($("#mat-nome")) $("#mat-nome").value = m.nome || m.descricao || "";
+  if ($("#mat-unidade")) $("#mat-unidade").value = m.unidade || "UN";
+  if ($("#mat-categoria")) {
+    $("#mat-categoria").value = m.categoria || m.grupo_tecnico || "";
+  }
+  if ($("#mat-especificacao")) {
+    $("#mat-especificacao").value = m.especificacao || m.descricao_tecnica || "";
+  }
+  if ($("#mat-status")) $("#mat-status").value = m.status || "Em revisão";
+
+  $("#mat-nome")?.focus();
+  showToast(`Editando material #${m.id}`, "info");
+};
+
+window.excluirMaterial = async function (id) {
+  try {
+    await apiRequest(`/materiais/${id}`, { method: "DELETE" });
+    showToast("Material excluído.", "success");
+    await carregarTudo({ forcarRede: true });
+  } catch (err) {
+    showToast(`Erro ao excluir material: ${err.message}`, "error");
+  }
+};
+
 function atualizarSelectsGlobais() {
   const matOptions = state.materiais
     .map(
@@ -439,9 +623,15 @@ function renderizarViewsNecessarias(viewAlvo = state.viewAtual) {
     v === "fornecedores" ||
     v === "vinculos"
   ) {
-    renderGestaoMateriais();
-    renderGestaoFornecedores();
-    renderVinculos();
+    if (typeof renderGestaoMateriais === "function") {
+      renderGestaoMateriais();
+    }
+    if (typeof renderGestaoFornecedores === "function") {
+      renderGestaoFornecedores();
+    }
+    if (typeof renderVinculos === "function") {
+      renderVinculos();
+    }
     state.sujas.gestaoMateriais = false;
     state.sujas.gestaoFornecedores = false;
     state.sujas.vinculos = false;
@@ -930,14 +1120,49 @@ window.abrirDetalheMaterial = function (materialId) {
 
 function renderGestaoFornecedores() {
   const tbody = $("#tbody-fornecedores");
+  const listaEl = $("#lista-gestao-forn");
+  if (!tbody && !listaEl) return;
+
+  const busca = normalizarTextoBusca($("#busca-gestao-forn")?.value || "");
+  const lista = busca
+    ? state.fornecedores.filter((f) =>
+        normalizarTextoBusca(
+          `${f.razao_social || ""} ${f.nome || ""} ${f.nome_fantasia || ""} ${f.cnpj || ""} ${
+            f.contato || ""
+          } ${f.email || ""}`
+        ).includes(busca)
+      )
+    : state.fornecedores;
+
+  if (listaEl) {
+    if (!lista.length) {
+      listaEl.innerHTML = `<div class="empty-state">Nenhum fornecedor encontrado.</div>`;
+    } else {
+      listaEl.innerHTML = lista
+        .map(
+          (f) => `
+          <div class="mat-card" onclick="editarFornecedorForm(${f.id})">
+            <div class="mat-card-top">
+              <span>${escapeHtml(f.razao_social || f.nome || "—")}</span>
+              <span class="code-tag">${escapeHtml(f.cnpj || "Sem CNPJ")}</span>
+            </div>
+            <div class="mat-card-meta">${escapeHtml(
+              [f.contato, f.email, f.telefone].filter(Boolean).join(" • ") || "Sem contato"
+            )}</div>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
   if (!tbody) return;
 
-  if (!state.fornecedores.length) {
+  if (!lista.length) {
     tbody.innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-400">Nenhum fornecedor cadastrado.</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = state.fornecedores
+  tbody.innerHTML = lista
     .map(
       (f) => `
       <tr class="border-b border-slate-800/80 text-xs hover:bg-slate-800/40">
@@ -962,6 +1187,62 @@ window.editarFornecedorForm = function (id) {
     state.fornecedores.find((x) => Number(x.id) === Number(id));
   if (!f) return;
 
+  const container = $("#form-edicao-forn-container");
+  if (container) {
+    container.innerHTML = `
+      <h3>Editar Fornecedor #${escapeHtml(f.id)}</h3>
+      <form id="form-editar-fornecedor-inline" class="form-grid">
+        <label>Razão social * <input type="text" name="razao_social" value="${escapeHtml(
+          f.razao_social || f.nome || ""
+        )}" required /></label>
+        <label>CNPJ <input type="text" name="cnpj" value="${escapeHtml(f.cnpj || "")}" /></label>
+        <label>Contato <input type="text" name="contato" value="${escapeHtml(
+          f.contato || ""
+        )}" /></label>
+        <label>E-mail <input type="email" name="email" value="${escapeHtml(
+          f.email || ""
+        )}" /></label>
+        <label>Telefone <input type="text" name="telefone" value="${escapeHtml(
+          f.telefone || ""
+        )}" /></label>
+        <label class="span-2">Observações <textarea name="observacoes" rows="3">${escapeHtml(
+          f.observacoes || ""
+        )}</textarea></label>
+        <button type="submit" class="btn-primary span-2">💾 Salvar fornecedor</button>
+      </form>
+      <div class="danger-zone">
+        <button type="button" class="btn-danger" onclick="excluirFornecedor(${f.id})">🗑️ Excluir fornecedor</button>
+      </div>`;
+
+    $("#form-editar-fornecedor-inline")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.currentTarget);
+      const razao = String(fd.get("razao_social") || "").trim();
+      if (!razao) {
+        showToast("Informe a razão social.", "warning");
+        return;
+      }
+      try {
+        await apiRequest(`/fornecedores/${f.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            nome: razao,
+            razao_social: razao,
+            cnpj: String(fd.get("cnpj") || "").trim() || null,
+            contato: String(fd.get("contato") || "").trim() || null,
+            email: String(fd.get("email") || "").trim() || null,
+            telefone: String(fd.get("telefone") || "").trim() || null,
+            observacoes: String(fd.get("observacoes") || "").trim() || null
+          })
+        });
+        showToast("Fornecedor atualizado.", "success");
+        await carregarTudo({ forcarRede: true });
+      } catch (err) {
+        showToast(`Erro ao atualizar fornecedor: ${err.message}`, "error");
+      }
+    });
+  }
+
   if ($("#forn-edit-id")) $("#forn-edit-id").value = f.id;
   if ($("#forn-nome")) $("#forn-nome").value = f.razao_social || f.nome || "";
   if ($("#forn-cnpj")) $("#forn-cnpj").value = f.cnpj || "";
@@ -985,7 +1266,7 @@ window.excluirFornecedor = async function (id) {
 };
 
 function renderVinculos() {
-  const tbody = $("#tbody-vinculos");
+  const tbody = $("#tbody-vinculos") || $("#tabela-vinculos-tbody");
   if (!tbody) return;
 
   if (!state.vinculos.length) {
@@ -1004,7 +1285,9 @@ function renderVinculos() {
           v.fornecedor_nome || `Fornecedor #${v.fornecedor_id}`
         )}</td>
         <td class="px-3 py-2 text-slate-300">${escapeHtml(v.tipo_relacao || "Fornecedor")}</td>
-        <td class="px-3 py-2 text-slate-400">${escapeHtml(formatDateBR(v.data_interacao))}</td>
+        <td class="px-3 py-2 text-slate-400">${escapeHtml(
+          v.fabricante_ofertado || formatDateBR(v.data_interacao)
+        )}</td>
         <td class="px-3 py-2 text-right">
           <button type="button" onclick="excluirVinculo(${v.id})"
             class="rounded-lg bg-rose-500/15 px-2.5 py-1 text-rose-300 hover:bg-rose-500/25">Remover</button>
@@ -1026,14 +1309,53 @@ window.excluirVinculo = async function (id) {
 
 function renderHistoricoCotacoes() {
   const tbody = $("#tbody-cotacoes");
+  const listaCards = $("#lista-cotacoes");
+  if (!tbody && !listaCards) return;
+
+  const busca = normalizarTextoBusca($("#busca-cotacoes")?.value || "");
+  const lista = busca
+    ? state.cotacoes.filter((c) =>
+        normalizarTextoBusca(
+          `${c.numero || ""} ${c.processo || ""} ${c.fornecedor_nome || ""} ${
+            c.data_emissao || ""
+          } ${c.frete || ""} ${c.observacoes || ""}`
+        ).includes(busca)
+      )
+    : state.cotacoes;
+
+  if (listaCards) {
+    if (!lista.length) {
+      listaCards.innerHTML = `<div class="empty-state">Nenhuma cotação encontrada.</div>`;
+    } else {
+      listaCards.innerHTML = lista
+        .map(
+          (c) => `
+          <div class="mat-card" onclick="verDetalhesCotacao(${c.id})">
+            <div class="mat-card-top">
+              <span><span class="code-tag">${escapeHtml(c.numero || `#${c.id}`)}</span> — ${escapeHtml(
+            c.fornecedor_nome || "—"
+          )}</span>
+              <span class="price-tag">${formatBRL(c.valor_total)}</span>
+            </div>
+            <div class="mat-card-meta">
+              Data: ${escapeHtml(formatDateBR(c.data_emissao))} • Frete: ${escapeHtml(
+            c.frete || "—"
+          )} • Itens: ${escapeHtml(c.qtd_itens ?? "—")}
+            </div>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
   if (!tbody) return;
 
-  if (!state.cotacoes.length) {
+  if (!lista.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="p-6 text-center text-slate-400">Nenhuma cotação importada ou cadastrada ainda.</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = state.cotacoes
+  tbody.innerHTML = lista
     .map(
       (c) => `
       <tr class="border-b border-slate-800/80 text-xs hover:bg-slate-800/40">
@@ -1058,49 +1380,42 @@ function renderHistoricoCotacoes() {
 window.verDetalhesCotacao = async function (cotacaoId) {
   try {
     const det = await apiRequest(`/cotacoes/${cotacaoId}`);
-    const box = $("#detalhe-cotacao-box");
+    const box = $("#detalhe-cotacao-box") || $("#detalhe-cotacao-container");
     if (!box) return;
     box.classList.remove("hidden");
 
     const itens = det.itens || [];
     box.innerHTML = `
-      <div class="flex items-center justify-between border-b border-slate-800 pb-2 mb-3">
+      <div class="detail-header">
         <div>
-          <h4 class="text-sm font-bold text-slate-100">Cotação ${escapeHtml(
-            det.cotacao?.numero || `#${cotacaoId}`
-          )} — ${escapeHtml(det.cotacao?.fornecedor_nome || "")}</h4>
-          <p class="text-xs text-slate-400">Data: ${escapeHtml(
+          <h4>Cotação ${escapeHtml(det.cotacao?.numero || `#${cotacaoId}`)} — ${escapeHtml(
+      det.cotacao?.fornecedor_nome || ""
+    )}</h4>
+          <p class="muted-text">Data: ${escapeHtml(
             formatDateBR(det.cotacao?.data_emissao)
           )} • Total: ${formatBRL(det.cotacao?.valor_total)}</p>
         </div>
-        <button type="button" onclick="$('#detalhe-cotacao-box')?.classList.add('hidden')"
-          class="rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700">Fechar</button>
+        <button type="button" class="btn-danger" onclick="excluirCotacao(${cotacaoId})">🗑️ Excluir</button>
       </div>
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-xs">
+      <div class="table-container" style="margin-top:0.75rem;">
+        <table>
           <thead>
-            <tr class="border-b border-slate-800 text-slate-400">
-              <th class="py-1.5 pr-2">Descrição</th>
-              <th class="py-1.5 px-2 text-right">Qtd</th>
-              <th class="py-1.5 px-2 text-right">Unitário</th>
-              <th class="py-1.5 pl-2 text-right">Total</th>
+            <tr>
+              <th>Descrição</th>
+              <th>Qtd</th>
+              <th>Unitário</th>
+              <th>Total</th>
             </tr>
           </thead>
           <tbody>
             ${itens
               .map(
                 (i) => `
-              <tr class="border-b border-slate-800/60">
-                <td class="py-1.5 pr-2 text-slate-200">${escapeHtml(i.descricao)}</td>
-                <td class="py-1.5 px-2 text-right text-slate-300">${formatNum(i.quantidade)} ${escapeHtml(
-                  i.unidade || "UN"
-                )}</td>
-                <td class="py-1.5 px-2 text-right text-emerald-400">${formatBRL(
-                  i.valor_unitario ?? i.preco_unitario
-                )}</td>
-                <td class="py-1.5 pl-2 text-right font-semibold text-slate-100">${formatBRL(
-                  i.valor_total
-                )}</td>
+              <tr>
+                <td>${escapeHtml(i.descricao)}</td>
+                <td>${formatNum(i.quantidade)} ${escapeHtml(i.unidade || "UN")}</td>
+                <td>${formatBRL(i.valor_unitario ?? i.preco_unitario)}</td>
+                <td>${formatBRL(i.valor_total)}</td>
               </tr>`
               )
               .join("")}
@@ -1193,7 +1508,7 @@ function renderComparativoGeral() {
 
 function renderPreviewCotacao(preview) {
   state.pdfPreview = preview;
-  const wrap = $("#preview-cotacao-wrap");
+  const wrap = $("#preview-cotacao-wrap") || $("#pdf-preview-panel");
   if (!wrap) return;
   wrap.classList.remove("hidden");
 
@@ -1202,24 +1517,41 @@ function renderPreviewCotacao(preview) {
   if ($("#prev-data")) $("#prev-data").value = preview.cabecalho?.data_emissao || "";
   if ($("#prev-frete")) $("#prev-frete").value = preview.cabecalho?.frete || "";
 
-  const alertaEl = $("#prev-alerta-duplicata");
+  if ($("#pdf-preview-summary")) {
+    $("#pdf-preview-summary").textContent = `${preview.itens?.length || 0} item(ns) • Arquivo: ${
+      preview.nome_arquivo || "—"
+    }`;
+  }
+
+  if ($("#pdf-preview-meta")) {
+    const cab = preview.cabecalho || {};
+    $("#pdf-preview-meta").innerHTML = [
+      `<span>Fornecedor: <strong>${escapeHtml(cab.fornecedor || "Não identificado")}</strong></span>`,
+      `<span>Processo/Nº: <strong>${escapeHtml(cab.numero || "—")}</strong></span>`,
+      `<span>Data: <strong>${escapeHtml(cab.data_emissao || "—")}</strong></span>`,
+      `<span>Frete: <strong>${escapeHtml(cab.frete || "—")}</strong></span>`,
+      `<span>Total estimado: <strong>${formatBRL(preview.valor_total_estimado)}</strong></span>`
+    ].join("");
+  }
+
+  const alertaEl = $("#prev-alerta-duplicata") || $("#pdf-preview-warnings");
   if (alertaEl) {
     if (preview.duplicada_existente) {
       alertaEl.classList.remove("hidden");
       alertaEl.textContent =
         preview.duplicada_mensagem || "Atenção: esta cotação parece já existir no sistema.";
-    } else {
+    } else if (!preview.duplicada_existente && $("#prev-alerta-duplicata")) {
       alertaEl.classList.add("hidden");
       alertaEl.textContent = "";
     }
   }
 
-  const tbody = $("#tbody-preview-itens");
+  const tbody = $("#tbody-preview-itens") || $("#pdf-preview-rows");
   if (!tbody) return;
 
   const itens = preview.itens || [];
   if (!itens.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="p-4 text-center text-xs text-amber-300">Nenhum item identificado automaticamente no arquivo. Você pode adicionar uma linha manualmente.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" class="muted-text">Nenhum item identificado automaticamente no arquivo.</td></tr>`;
     return;
   }
 
@@ -1228,47 +1560,38 @@ function renderPreviewCotacao(preview) {
       const vUnit = Number(it.valor_unitario ?? it.preco_unitario ?? 0);
       const vTot = Number(it.valor_total ?? 0);
       return `
-        <tr class="border-b border-slate-800/80 text-xs" data-prev-idx="${idx}">
-          <td class="p-2 text-center">
-            <input type="checkbox" class="prev-item-check rounded" checked />
-          </td>
-          <td class="p-2">
-            <input type="text" class="prev-item-desc w-full rounded bg-slate-950 border border-slate-700 px-2 py-1 text-slate-100" value="${escapeHtml(
-              it.descricao || ""
-            )}" />
-          </td>
-          <td class="p-2">
-            <input type="number" step="any" class="prev-item-qtd w-20 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-right text-slate-100" value="${escapeHtml(
-              it.quantidade ?? 1
-            )}" />
-          </td>
-          <td class="p-2">
-            <input type="text" class="prev-item-un w-16 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-slate-100" value="${escapeHtml(
-              it.unidade || "UN"
-            )}" />
-          </td>
-          <td class="p-2">
-            <input type="number" step="0.01" class="prev-item-unit w-24 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-right text-emerald-300" value="${escapeHtml(
-              vUnit
-            )}" />
-          </td>
-          <td class="p-2">
-            <input type="number" step="0.01" class="prev-item-tot w-24 rounded bg-slate-950 border border-slate-700 px-2 py-1 text-right text-slate-100" value="${escapeHtml(
-              vTot
-            )}" />
-          </td>
-          <td class="p-2 text-center">
-            <input type="checkbox" class="prev-item-novo rounded" ${
-              it.criar_novo_material || !it.material_id ? "checked" : ""
-            } title="Criar novo material se não vinculado" />
-          </td>
+        <tr data-prev-idx="${idx}">
+          <td><input type="text" class="prev-item-tag" data-field="tag" value="${escapeHtml(
+            it.tag || ""
+          )}" /></td>
+          <td><textarea class="desc prev-item-desc">${escapeHtml(it.descricao || "")}</textarea></td>
+          <td><input type="number" step="any" class="prev-item-qtd" value="${escapeHtml(
+            it.quantidade ?? 1
+          )}" /></td>
+          <td><input type="text" class="prev-item-un" value="${escapeHtml(
+            it.unidade || "UN"
+          )}" /></td>
+          <td><input type="number" step="0.01" class="price prev-item-unit" value="${escapeHtml(
+            vUnit
+          )}" /></td>
+          <td><input type="number" step="0.01" class="price prev-item-tot" value="${escapeHtml(
+            vTot
+          )}" /></td>
+          <td><input type="text" value="${escapeHtml(it.prazo_entrega || "")}" /></td>
+          <td><input type="text" value="${escapeHtml(it.fabricante || "")}" /></td>
+          <td><span class="pdf-confidence ${it.alerta ? "baixo" : "alto"}">${
+        it.alerta ? "Revisar" : "OK"
+      }</span></td>
+          <td><input type="checkbox" class="prev-item-check" checked /></td>
         </tr>`;
     })
     .join("");
 }
 
 function coletarItensPreviewEditados() {
-  const rows = $$("#tbody-preview-itens tr[data-prev-idx]");
+  const rows = $$(
+    "#tbody-preview-itens tr[data-prev-idx], #pdf-preview-rows tr[data-prev-idx]"
+  );
   const baseItens = state.pdfPreview?.itens || [];
   const selecionados = [];
 
@@ -1281,11 +1604,17 @@ function coletarItensPreviewEditados() {
     const descricao = (tr.querySelector(".prev-item-desc")?.value || "").trim();
     if (!descricao) continue;
 
+    const tag = (tr.querySelector(".prev-item-tag")?.value || "").trim() || null;
     const quantidade = Number(tr.querySelector(".prev-item-qtd")?.value || 1) || 1;
     const unidade = (tr.querySelector(".prev-item-un")?.value || "UN").trim() || "UN";
     let valor_unitario = Number(tr.querySelector(".prev-item-unit")?.value || 0);
     let valor_total = Number(tr.querySelector(".prev-item-tot")?.value || 0);
-    const criar_novo_material = Boolean(tr.querySelector(".prev-item-novo")?.checked);
+    const criar_novo_material = Boolean(
+      $("#criar-mat-faltantes")?.checked ??
+        tr.querySelector(".prev-item-novo")?.checked ??
+        orig.criar_novo_material ??
+        !orig.material_id
+    );
 
     if (valor_total <= 0 && valor_unitario > 0) {
       valor_total = Number((quantidade * valor_unitario).toFixed(2));
@@ -1295,6 +1624,7 @@ function coletarItensPreviewEditados() {
 
     selecionados.push({
       ...orig,
+      tag,
       descricao,
       quantidade,
       unidade,
@@ -1541,9 +1871,6 @@ function ativarViewPrincipal(viewName) {
     const mostrar = sec === secaoAtiva;
     sec.classList.toggle("active", mostrar);
     sec.classList.toggle("hidden", !mostrar);
-    if (sec.style) {
-      sec.style.display = mostrar ? "" : "none";
-    }
   }
 
   if (secaoAtiva && secaoAtiva.id === "view-placeholder") {
@@ -1560,7 +1887,6 @@ function ativarViewPrincipal(viewName) {
       secaoAtiva = fallbackSec;
       secaoAtiva.classList.add("active");
       secaoAtiva.classList.remove("hidden");
-      if (secaoAtiva.style) secaoAtiva.style.display = "";
     }
   }
 
@@ -1574,7 +1900,6 @@ function ativarViewPrincipal(viewName) {
         paineisInternos.forEach((p, idx) => {
           const mostrar = idx === 0;
           p.classList.toggle("hidden", !mostrar);
-          if (p.style) p.style.display = mostrar ? "" : "none";
         });
       }
     }
@@ -1603,10 +1928,8 @@ function ativarSubAba(btn) {
   for (const p of paineis) {
     if (p.id === alvoLimpo || p.id === `tab-${alvoLimpo}` || p.id === `subtab-${alvoLimpo}`) {
       p.classList.remove("hidden");
-      if (p.style) p.style.display = "";
     } else if (alvoLimpo) {
       p.classList.add("hidden");
-      if (p.style) p.style.display = "none";
     }
   }
 }
@@ -1710,10 +2033,31 @@ function bindEventos() {
       }
     }
 
-    const tabEl = e.target.closest("[data-tab], [data-subtab]");
+    const tabEl = e.target.closest("[data-tab], [data-subtab], [data-matmode], [data-fornmode], [data-cotmode]");
     if (tabEl) {
       e.preventDefault();
       ativarSubAba(tabEl);
+
+      const matMode = tabEl.getAttribute("data-matmode");
+      if (matMode) {
+        ["edit", "new", "import"].forEach((m) => {
+          $(`#mat-mode-${m}`)?.classList.toggle("hidden", m !== matMode);
+        });
+      }
+
+      const fornMode = tabEl.getAttribute("data-fornmode");
+      if (fornMode) {
+        ["dir", "new"].forEach((m) => {
+          $(`#forn-mode-${m}`)?.classList.toggle("hidden", m !== fornMode);
+        });
+      }
+
+      const cotMode = tabEl.getAttribute("data-cotmode");
+      if (cotMode) {
+        ["manual", "import", "historico"].forEach((m) => {
+          $(`#cot-mode-${m}`)?.classList.toggle("hidden", m !== cotMode);
+        });
+      }
     }
   });
 
@@ -1794,96 +2138,98 @@ function bindEventos() {
 
   $("#btn-exportar-csv")?.addEventListener("click", exportarCatalogoCsv);
 
-  $("#busca-gestao-materiais")?.addEventListener("input", renderGestaoMateriais);
+  $("#busca-gestao-materiais")?.addEventListener("input", () => {
+    if (typeof renderGestaoMateriais === "function") renderGestaoMateriais();
+  });
+  $("#busca-gestao-mat")?.addEventListener("input", renderGestaoMateriais);
+  $("#filtro-status-gestao-mat")?.addEventListener("change", renderGestaoMateriais);
+  $("#busca-gestao-forn")?.addEventListener("input", renderGestaoFornecedores);
+  $("#busca-cotacoes")?.addEventListener("input", renderHistoricoCotacoes);
+  $("#btn-atualizar-cotacoes")?.addEventListener("click", () => carregarTudo({ forcarRede: true }));
   $("#busca-comparativo")?.addEventListener("input", renderComparativoGeral);
 
-  $("#form-material")?.addEventListener("submit", async (e) => {
+  // Cadastro de novo material no index.html (#form-novo-material)
+  $("#form-novo-material")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const editId = ($("#mat-edit-id")?.value || "").trim();
-    const nome = ($("#mat-nome")?.value || "").trim();
+    const fd = new FormData(e.currentTarget);
+    const nome = String(fd.get("descricao") || "").trim();
     if (!nome) {
-      showToast("Informe o nome/descrição do material.", "warning");
+      showToast("Informe a descrição do material.", "warning");
       return;
     }
 
     const payload = {
-      codigo: ($("#mat-codigo")?.value || "").trim() || null,
+      codigo: String(fd.get("codigo") || "").trim() || null,
       nome,
       descricao: nome,
-      unidade: ($("#mat-unidade")?.value || "UN").trim() || "UN",
-      categoria: ($("#mat-categoria")?.value || "").trim() || classificarGrupoLocal(nome),
-      grupo_tecnico: ($("#mat-categoria")?.value || "").trim() || classificarGrupoLocal(nome),
-      especificacao: ($("#mat-especificacao")?.value || "").trim() || null,
-      status: ($("#mat-status")?.value || "Em revisão").trim()
+      unidade: "UN",
+      categoria: String(fd.get("categoria") || "").trim() || classificarGrupoLocal(nome),
+      grupo_tecnico: String(fd.get("categoria") || "").trim() || classificarGrupoLocal(nome),
+      dn: String(fd.get("dn") || "").trim() || null,
+      pn: String(fd.get("pn") || "").trim() || null,
+      material_fabricacao: String(fd.get("material_fabricacao") || "").trim() || null,
+      tipo_conexao: String(fd.get("tipo_conexao") || "").trim() || null,
+      acionamento: String(fd.get("acionamento") || "").trim() || null,
+      aplicacao: String(fd.get("aplicacao") || "").trim() || null,
+      fabricante: String(fd.get("fabricante") || "").trim() || null,
+      modelo: String(fd.get("modelo") || "").trim() || null,
+      especificacao: String(fd.get("descricao_tecnica") || "").trim() || null,
+      descricao_tecnica: String(fd.get("descricao_tecnica") || "").trim() || null,
+      status: String(fd.get("status") || "Em revisão").trim()
     };
 
     try {
-      if (editId) {
-        await apiRequest(`/materiais/${editId}`, {
-          method: "PUT",
-          body: JSON.stringify(payload)
-        });
-        showToast("Material atualizado com sucesso.", "success");
-      } else {
-        await apiRequest("/materiais", {
-          method: "POST",
-          body: JSON.stringify(payload)
-        });
-        showToast("Material cadastrado com sucesso.", "success");
-      }
-      e.target.reset();
-      if ($("#mat-edit-id")) $("#mat-edit-id").value = "";
+      await apiRequest("/materiais", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      showToast("Material cadastrado com sucesso.", "success");
+      e.currentTarget.reset();
       await carregarTudo({ forcarRede: true });
     } catch (err) {
       showToast(`Erro ao salvar material: ${err.message}`, "error");
     }
   });
 
-  $("#form-fornecedor")?.addEventListener("submit", async (e) => {
+  // Cadastro de novo fornecedor no index.html (#form-novo-fornecedor)
+  $("#form-novo-fornecedor")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const editId = ($("#forn-edit-id")?.value || "").trim();
-    const razao = ($("#forn-nome")?.value || "").trim();
+    const fd = new FormData(e.currentTarget);
+    const razao = String(fd.get("razao_social") || "").trim();
     if (!razao) {
-      showToast("Informe o nome / razão social do fornecedor.", "warning");
+      showToast("Informe a razão social do fornecedor.", "warning");
       return;
     }
 
-    const payload = {
-      nome: razao,
-      razao_social: razao,
-      cnpj: ($("#forn-cnpj")?.value || "").trim() || null,
-      contato: ($("#forn-contato")?.value || "").trim() || null,
-      email: ($("#forn-email")?.value || "").trim() || null,
-      telefone: ($("#forn-telefone")?.value || "").trim() || null,
-      observacoes: ($("#forn-obs")?.value || "").trim() || null
-    };
-
     try {
-      if (editId) {
-        await apiRequest(`/fornecedores/${editId}`, {
-          method: "PUT",
-          body: JSON.stringify(payload)
-        });
-        showToast("Fornecedor atualizado.", "success");
-      } else {
-        await apiRequest("/fornecedores", {
-          method: "POST",
-          body: JSON.stringify(payload)
-        });
-        showToast("Fornecedor cadastrado.", "success");
-      }
-      e.target.reset();
-      if ($("#forn-edit-id")) $("#forn-edit-id").value = "";
+      await apiRequest("/fornecedores", {
+        method: "POST",
+        body: JSON.stringify({
+          nome: razao,
+          razao_social: razao,
+          nome_fantasia: String(fd.get("nome_fantasia") || "").trim() || null,
+          cnpj: String(fd.get("cnpj") || "").trim() || null,
+          contato: String(fd.get("contato") || "").trim() || null,
+          email: String(fd.get("email") || "").trim() || null,
+          telefone: String(fd.get("telefone") || "").trim() || null,
+          site: String(fd.get("site") || "").trim() || null,
+          observacoes: String(fd.get("observacoes") || "").trim() || null
+        })
+      });
+      showToast("Fornecedor cadastrado.", "success");
+      e.currentTarget.reset();
       await carregarTudo({ forcarRede: true });
     } catch (err) {
       showToast(`Erro ao salvar fornecedor: ${err.message}`, "error");
     }
   });
 
-  $("#form-vinculo")?.addEventListener("submit", async (e) => {
+  // Novo vínculo no index.html (#form-novo-vinculo)
+  $("#form-novo-vinculo")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const material_id = Number($("#vinc-mat")?.value || 0);
-    const fornecedor_id = Number($("#vinc-forn")?.value || 0);
+    const fd = new FormData(e.currentTarget);
+    const material_id = Number(fd.get("material_id") || 0);
+    const fornecedor_id = Number(fd.get("fornecedor_id") || 0);
     if (!material_id || !fornecedor_id) {
       showToast("Selecione o material e o fornecedor.", "warning");
       return;
@@ -1895,7 +2241,9 @@ function bindEventos() {
         body: JSON.stringify({
           material_id,
           fornecedor_id,
-          tipo_relacao: ($("#vinc-tipo")?.value || "Fornecedor").trim()
+          tipo_relacao: String(fd.get("tipo_relacao") || "Fornecedor").trim(),
+          fabricante_ofertado: String(fd.get("fabricante_ofertado") || "").trim() || null,
+          data_interacao: String(fd.get("data_interacao") || "").trim() || null
         })
       });
       showToast("Vínculo criado com sucesso.", "success");
@@ -1904,13 +2252,15 @@ function bindEventos() {
       showToast(`Erro ao criar vínculo: ${err.message}`, "error");
     }
   });
-
-  $("#form-importar-base")?.addEventListener("submit", async (e) => {
+  // Importação da Base de Itens (#form-importar-base e #form-import-base)
+  const formImportBase = $("#form-importar-base") || $("#form-import-base");
+  formImportBase?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const inputFile =
       $("#arquivo-base-itens") ||
       $("#planilha-base") ||
-      e.target.querySelector('input[type="file"]');
+      $("#arq-base-itens") ||
+      e.currentTarget.querySelector('input[type="file"]');
     const file = inputFile?.files?.[0];
     if (!file) {
       showToast("Selecione a planilha (.xlsx) da Base de itens.", "warning");
@@ -1921,7 +2271,7 @@ function bindEventos() {
       ($("#nome-aba-base")?.value || $("#aba-base-itens")?.value || "Base de itens").trim() ||
       "Base de itens";
     const atualizarExistentes = Boolean(
-      $("#atualizar-base-existentes")?.checked ?? true
+      $("#atualizar-base-existentes")?.checked ?? $("#sobrescrever-base")?.checked ?? true
     );
 
     const fd = new FormData();
@@ -1930,7 +2280,8 @@ function bindEventos() {
     fd.append("nome_aba", nomeAba);
     fd.append("atualizar_existentes", String(atualizarExistentes));
 
-    const msgBox = $("#msg-importar-base") || $("#resultado-importar-base");
+    const msgBox =
+      $("#msg-importar-base") || $("#resultado-importar-base") || $("#import-base-feedback");
 
     try {
       const res = await apiRequest("/materiais/importar", {
@@ -1941,28 +2292,141 @@ function bindEventos() {
         res.atualizados || 0
       } atualizado(s).`;
       if (msgBox) {
-        msgBox.className =
-          "mt-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200";
+        msgBox.className = "import-feedback success";
         msgBox.textContent = resumo;
       }
       showToast(resumo, "success");
       await carregarTudo({ forcarRede: true });
     } catch (err) {
       if (msgBox) {
-        msgBox.className =
-          "mt-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200";
+        msgBox.className = "import-feedback error";
         msgBox.textContent = `Erro: ${err.message}`;
       }
       showToast(`Erro na importação: ${err.message}`, "error");
     }
   });
 
-  $("#form-upload-pdf")?.addEventListener("submit", async (e) => {
+  // Lançamento manual de cotação no index.html
+  const rascunhoItens = [];
+  const renderRascunhoCotacao = () => {
+    const tbody = $("#cot-draft-tbody");
+    const totalEl = $("#cot-draft-total");
+    if (!tbody) return;
+    if (!rascunhoItens.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="muted-text">Nenhum item adicionado ainda.</td></tr>`;
+      if (totalEl) totalEl.textContent = `Total da Cotação: ${formatBRL(0)}`;
+      return;
+    }
+    const soma = rascunhoItens.reduce((acc, item) => acc + item.valor_total, 0);
+    tbody.innerHTML = rascunhoItens
+      .map(
+        (it, idx) => `
+        <tr>
+          <td>${escapeHtml(it.descricao)}</td>
+          <td>${formatNum(it.quantidade)}</td>
+          <td>${escapeHtml(it.unidade)}</td>
+          <td>${formatBRL(it.valor_unitario)}</td>
+          <td>${formatBRL(it.valor_total)}</td>
+          <td>${escapeHtml(it.prazo_entrega || "—")}</td>
+          <td><button type="button" class="btn-link-danger" data-rm-idx="${idx}">Remover</button></td>
+        </tr>`
+      )
+      .join("");
+    if (totalEl) totalEl.textContent = `Total da Cotação: ${formatBRL(soma)}`;
+  };
+
+  $("#cot-draft-tbody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-rm-idx]");
+    if (!btn) return;
+    rascunhoItens.splice(Number(btn.getAttribute("data-rm-idx")), 1);
+    renderRascunhoCotacao();
+  });
+
+  $("#btn-add-cot-item")?.addEventListener("click", () => {
+    const matSel = $("#cot-item-mat");
+    const matId = Number(matSel?.value || 0) || null;
+    const matObj = matId ? state.indices.materiaisPorId.get(matId) : null;
+    const descricao = (matObj?.nome || matObj?.descricao || matSel?.selectedOptions?.[0]?.textContent || "").trim();
+    const quantidade = Number($("#cot-item-qtd")?.value || 1) || 1;
+    const unidade = ($("#cot-item-unid")?.value || "UN").trim() || "UN";
+    const valor_unitario = Number($("#cot-item-preco")?.value || 0);
+    const prazo_entrega = ($("#cot-item-prazo")?.value || "").trim() || null;
+    const observacoes = ($("#cot-item-obs")?.value || "").trim() || null;
+
+    if (!descricao || valor_unitario <= 0) {
+      showToast("Selecione um material e informe um preço unitário maior que zero.", "warning");
+      return;
+    }
+
+    const valor_total = Number((quantidade * valor_unitario).toFixed(2));
+    rascunhoItens.push({
+      material_id: matId,
+      descricao,
+      quantidade,
+      unidade,
+      valor_unitario,
+      preco_unitario: valor_unitario,
+      valor_total,
+      prazo_entrega,
+      observacoes,
+      criar_novo_material: !matId
+    });
+    renderRascunhoCotacao();
+    if ($("#cot-item-preco")) $("#cot-item-preco").value = "";
+    if ($("#cot-item-obs")) $("#cot-item-obs").value = "";
+  });
+
+  $("#btn-salvar-cotacao-manual")?.addEventListener("click", async () => {
+    const processo = ($("#cot-man-processo")?.value || "").trim();
+    const data_emissao = ($("#cot-man-data")?.value || "").trim();
+    const fornNovo = ($("#cot-man-forn-novo")?.value || "").trim();
+    const fornSelText = ($("#cot-man-forn-select")?.selectedOptions?.[0]?.textContent || "").trim();
+    const fornecedor = fornNovo || fornSelText;
+    const observacoes = ($("#cot-man-obs")?.value || "").trim();
+
+    if (!processo) {
+      showToast("Informe o processo / requisição.", "warning");
+      return;
+    }
+    if (!rascunhoItens.length) {
+      showToast("Adicione pelo menos um item à cotação.", "warning");
+      return;
+    }
+
+    try {
+      await apiRequest("/cotacoes/importar-json", {
+        method: "POST",
+        body: JSON.stringify({
+          cabecalho: {
+            fornecedor,
+            numero: processo,
+            processo,
+            data_emissao,
+            observacoes
+          },
+          permitir_duplicado: true,
+          itens: rascunhoItens
+        })
+      });
+      rascunhoItens.length = 0;
+      renderRascunhoCotacao();
+      $("#form-cotacao-manual")?.reset();
+      showToast("Cotação manual salva com sucesso!", "success");
+      await carregarTudo({ forcarRede: true });
+    } catch (err) {
+      showToast(`Erro ao salvar cotação: ${err.message}`, "error");
+    }
+  });
+
+  // Upload de PDF / Planilha de Cotação (#form-upload-pdf e #form-import-cotacao)
+  const formUploadCot = $("#form-upload-pdf") || $("#form-import-cotacao");
+  formUploadCot?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const inputFile =
       $("#arquivo-cotacao-pdf") ||
       $("#pdf-cotacao-file") ||
-      e.target.querySelector('input[type="file"]');
+      $("#arq-cotacao") ||
+      e.currentTarget.querySelector('input[type="file"]');
     const file = inputFile?.files?.[0];
     if (!file) {
       showToast("Selecione um arquivo PDF ou planilha (.xlsx/.csv).", "warning");
@@ -1978,6 +2442,17 @@ function bindEventos() {
           method: "POST",
           body: fd
         });
+        const procInput = ($("#proc-import-cotacao")?.value || "").trim();
+        const dataInput = ($("#data-import-cotacao")?.value || "").trim();
+        const fornInput = ($("#forn-padrao-cotacao")?.value || "").trim();
+        const freteInput = ($("#frete-import-cotacao")?.value || "").trim();
+        preview.cabecalho = {
+          ...(preview.cabecalho || {}),
+          numero: procInput || preview.cabecalho?.numero || "",
+          data_emissao: dataInput || preview.cabecalho?.data_emissao || "",
+          fornecedor: fornInput || preview.cabecalho?.fornecedor || "",
+          frete: freteInput || preview.cabecalho?.frete || ""
+        };
         renderPreviewCotacao(preview);
         showToast(
           `Pré-visualização gerada (${preview.itens?.length || 0} itens encontrados).`,
@@ -1996,7 +2471,15 @@ function bindEventos() {
     }
   });
 
-  $("#btn-confirmar-importacao-cotacao")?.addEventListener("click", async () => {
+  $("#btn-cancelar-preview")?.addEventListener("click", () => {
+    $("#pdf-preview-panel")?.classList.add("hidden");
+    $("#preview-cotacao-wrap")?.classList.add("hidden");
+    state.pdfPreview = null;
+  });
+
+  const btnConfirmarImport =
+    $("#btn-confirmar-importacao-cotacao") || $("#btn-confirmar-preview");
+  btnConfirmarImport?.addEventListener("click", async () => {
     const itens = coletarItensPreviewEditados();
     if (!itens.length) {
       showToast("Marque pelo menos um item válido para importar.", "warning");
@@ -2005,10 +2488,14 @@ function bindEventos() {
 
     const payload = {
       cabecalho: {
-        fornecedor: ($("#prev-fornecedor")?.value || "").trim(),
-        numero: ($("#prev-numero")?.value || "").trim(),
-        data_emissao: ($("#prev-data")?.value || "").trim(),
-        frete: ($("#prev-frete")?.value || "").trim(),
+        fornecedor:
+          ($("#prev-fornecedor")?.value || $("#forn-padrao-cotacao")?.value || "").trim(),
+        numero:
+          ($("#prev-numero")?.value || $("#proc-import-cotacao")?.value || "").trim(),
+        data_emissao:
+          ($("#prev-data")?.value || $("#data-import-cotacao")?.value || "").trim(),
+        frete:
+          ($("#prev-frete")?.value || $("#frete-import-cotacao")?.value || "").trim(),
         observacoes: ""
       },
       hash_arquivo: state.pdfPreview?.hash_arquivo || null,
@@ -2027,6 +2514,7 @@ function bindEventos() {
         "success"
       );
       $("#preview-cotacao-wrap")?.classList.add("hidden");
+      $("#pdf-preview-panel")?.classList.add("hidden");
       state.pdfPreview = null;
       await carregarTudo({ forcarRede: true });
     } catch (err) {
