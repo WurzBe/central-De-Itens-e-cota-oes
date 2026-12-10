@@ -113,6 +113,13 @@ border-radius: var(--radius);
 padding: 1rem;
 }
 
+.empty-state {
+padding: 1.5rem;
+text-align: center;
+color: var(--text-muted);
+font-size: 0.88rem;
+}
+
 /* Filtros */
 .filter-bar {
 display: grid;
@@ -243,6 +250,11 @@ display: flex;
 align-items: center;
 gap: 0.65rem;
 border: 1px solid rgba(56, 189, 248, 0.35);
+background: rgba(56, 189, 248, 0.1);
+color: #bae6fd;
+}
+.import-feedback.info {
+border-color: rgba(56, 189, 248, 0.35);
 background: rgba(56, 189, 248, 0.1);
 color: #bae6fd;
 }
@@ -521,6 +533,8 @@ border-radius: 10px;
 font-size: 0.88rem;
 z-index: 999;
 }
+.toast.success { border-color: #22c55e; }
+.toast.error { border-color: #ef4444; }
 
 @media (max-width: 1200px) {
 .cards-container { grid-template-columns: 1fr; }
@@ -536,7 +550,7 @@ z-index: 999;
 .action-banner, .cot-submit-bar, .confirm-danger-box { flex-direction: column; align-items: flex-start; }
 }
 
-/* Pré-leitura de PDF: revisão humana antes de gravar */
+/* Pré-leitura de PDF/Planilha: revisão humana antes de gravar */
 .pdf-preview-panel { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); }
 .pdf-preview-panel.hidden { display: none; }
 .pdf-preview-heading, .pdf-preview-actions { display:flex; align-items:center; justify-content:space-between; gap:.8rem; flex-wrap:wrap; }
@@ -556,7 +570,6 @@ z-index: 999;
 .pdf-preview-actions { justify-content:flex-end; margin-top:1rem; }
 .pdf-preview-warnings { margin-top:.65rem; }
 
-/* Prévia de PDF: campos técnicos editáveis sem alterar o tema original */
 .pdf-preview-table textarea {
 min-width: 260px;
 width: 100%;
@@ -571,11 +584,3 @@ font: inherit;
 font-size: .82rem;
 }
 .pdf-preview-table input[data-field="tag"] { min-width: 78px; max-width: 100px; }
-.toast.success { border-color: #22c55e; }
-.toast.error { border-color: #ef4444; }
-.import-feedback.info {
-border-color: rgba(56, 189, 248, 0.35);
-background: rgba(56, 189, 248, 0.1);
-color: #bae6fd;
-}
-
